@@ -5,14 +5,13 @@
  */
 
 import { sanitizeBannerUrl } from "../utils/sanitizeUrl";
+import { isValidStellarAddress } from "./validation/stellarAddress";
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
 export const POST_MAX_CHARS = 280;
 export const USERNAME_MIN = 3;
 export const USERNAME_MAX = 32;
-/** Stellar / Soroban public key: G… or C… followed by 55 base-32 chars */
-const STELLAR_ADDRESS_RE = /^[GC][A-Z2-7]{55}$/;
 /** Allowed username characters: alphanumeric + underscore */
 const USERNAME_RE = /^[a-zA-Z0-9_]+$/;
 
@@ -65,7 +64,7 @@ export function validateUsername(value: string): ValidationResult {
 export function validateStellarAddress(value: string): ValidationResult {
   const trimmed = value.trim();
   if (!trimmed) return { valid: false, error: "Stellar address is required." };
-  if (!STELLAR_ADDRESS_RE.test(trimmed))
+  if (!isValidStellarAddress(trimmed, { allowContract: true }))
     return {
       valid: false,
       error: "Enter a valid Stellar address (starts with G or C, 56 characters).",
