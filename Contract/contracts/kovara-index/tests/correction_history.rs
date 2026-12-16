@@ -203,3 +203,34 @@ fn rejected_correction_leaves_history_and_value_unchanged() {
     assert_eq!(s.client.get_daily_index(&s.country, &1), Some(1_000));
     assert_eq!(s.client.get_revision_count(&s.country, &1), 1);
 }
+
+#[test]
+fn revision_pages_are_stable_as_history_grows() {
+    let s = setup();
+    let reason = reason_of_len(&s.env, 4);
+    for value in [1_100, 1_200, 1_300] {
+        s.client
+            .correct_daily_index(&s.authority, &s.country, &1, &value, &reason);
+    }
+
+    let first = s.client.get_revision_page(&s.country, &1, &0, &2);
+    assert_eq!(first.total, 4);
+    assert_eq!(first.revisions.len(), 2);
+    assert_eq!(first.next_cursor, Some(2));
+
+    s.client
+        .correct_daily_index(&s.authority, &s.country, &1, &1_400, &reason);
+    assert_eq!(
+        s.client.get_revision_page(&s.country, &1, &0, &2).revisions,
+        first.revisions
+    );
+
+    let rest = s.client.get_revision_page(&s.country, &1, &2, &100);
+    assert_eq!(rest.revisions.len(), 3);
+    assert_eq!(rest.next_cursor, None);
+    assert!(s
+        .client
+        .get_revision_page(&s.country, &1, &5, &2)
+        .revisions
+        .is_empty());
+}

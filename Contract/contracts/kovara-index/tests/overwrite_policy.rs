@@ -188,3 +188,27 @@ fn unauthorized_and_invalid_corrections_are_rejected() {
     assert_eq!(client.get_daily_index(&country, &1), Some(10_000));
     assert_eq!(client.get_daily_index(&country, &2), None);
 }
+
+#[test]
+fn source_commitment_is_emitted_and_cannot_be_overwritten() {
+    use soroban_sdk::{testutils::Events as _, BytesN};
+
+    let env = Env::default();
+    let (client, updater, authority) = setup(&env);
+    let country = Symbol::new(&env, "NG");
+    let first = BytesN::from_array(&env, &[1; 32]);
+    let second = BytesN::from_array(&env, &[2; 32]);
+
+    client.set_daily_index_with_commitment(&updater, &country, &1, &10_000, &first);
+    assert_eq!(env.events().all().events().len(), 1);
+
+    assert_eq!(
+        client.try_set_daily_index_with_commitment(&updater, &country, &1, &11_000, &second),
+        Err(Ok(Error::DuplicateWrite))
+    );
+    assert!(env.events().all().events().is_empty());
+
+    client.set_correction_authority(&authority);
+    client.correct_daily_index(&authority, &country, &1, &12_000, &fix(&env));
+    assert_eq!(client.get_source_commitment(&country, &1), Some(first));
+}
