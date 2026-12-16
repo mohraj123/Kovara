@@ -6,6 +6,15 @@
 //! daily index value per country/date. The aggregation and rounding policies
 //! for the daily index are owned by later contract issues.
 //!
+//! # Country identifiers are a closed set
+//!
+//! Every entry point that takes a `country` first checks it against
+//! [`registry::COUNTRY_CODES`], which mirrors `PriceVault`'s registry. Writes
+//! refuse an unsupported identifier with [`Error::InvalidCountry`] before
+//! authorization or any storage access; reads report it as "not found"
+//! (`None`, or `0` for a revision count). An unsupported country never reaches
+//! a storage key.
+//!
 //! # Write-once daily values
 //!
 //! A `(country, date)` entry is immutable after its first successful write.
@@ -46,6 +55,34 @@
 
 use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Symbol};
 
+// ── Identifier registry ──────────────────────────────────────────────────────
+
+/// Country identifiers recognised by this contract.
+///
+/// The list is intentionally identical to `PriceVault`'s `registry::COUNTRY_CODES`
+/// so that a country accepted for a price submission is also accepted for an
+/// index write or read, and nothing else is. It is copied rather than imported
+/// so each contract can be deployed and versioned independently; keeping the
+/// two lists in sync is part of a registry upgrade.
+pub mod registry {
+    use soroban_sdk::{Env, Symbol};
+
+    /// Supported ISO 3166-1 alpha-2 country codes — mirrors `PriceVault`.
+    pub const COUNTRY_CODES: &[&str] = &[
+        "US", "GB", "NG", "KE", "IN", "BR", "DE", "FR", "JP", "CN", "ZA", "GH", "EG", "TZ", "UG",
+        "ET", "PH", "ID", "MX", "AR",
+    ];
+
+    /// Whether `country` is a supported ISO 3166-1 alpha-2 identifier.
+    ///
+    /// Pure: no storage access, no ledger access, no events.
+    pub fn is_supported_country(env: &Env, country: &Symbol) -> bool {
+        COUNTRY_CODES
+            .iter()
+            .any(|code| &Symbol::new(env, code) == country)
+    }
+}
+
 /// Maximum allowed KVI value (fixed-point, 8 decimal places).
 /// Represents 1 000 000.00000000 — one million units.
 /// Values above this ceiling are rejected as out-of-range.
@@ -82,6 +119,9 @@ pub enum Error {
     AuthorityAlreadyConfigured = 8,
     /// No daily value exists for `(country, date)` to correct.
     NotFound = 9,
+    /// The country identifier is not in the supported ISO 3166-1 alpha-2
+    /// registry. Matches the guard `PriceVault` applies at its boundary.
+    InvalidCountry = 10,
     /// No admin has been configured, so updater management is unavailable.
     AdminNotConfigured = 20,
     /// An admin has already been configured; the role is one-shot.
@@ -135,6 +175,7 @@ impl KovaraIndex {
     /// a published value.
     ///
     /// # Errors
+    /// * [`Error::InvalidCountry`] — `country` is not in the supported registry.
     /// * [`Error::InvalidDate`] — `date == 0`.
     /// * [`Error::DuplicateWrite`] — this country/date already has a value.
     pub fn set_daily_index(
@@ -145,6 +186,9 @@ impl KovaraIndex {
         value: i128,
     ) -> Result<(), Error> {
         // 1. Pure checks, before auth and before any write.
+        if !registry::is_supported_country(&env, &country) {
+            return Err(Error::InvalidCountry);
+        }
         if date == 0 {
             return Err(Error::InvalidDate);
         }
@@ -176,7 +220,13 @@ impl KovaraIndex {
     }
 
     /// Read a stored daily index value, if present.
+    ///
+    /// Returns `None` for an unsupported `country` identifier, an unknown
+    /// `(country, date)` pair, or a country that has never had a value written.
     pub fn get_daily_index(env: Env, country: Symbol, date: u64) -> Option<i128> {
+        if !registry::is_supported_country(&env, &country) {
+            return None;
+        }
         env.storage()
             .persistent()
             .get(&DataKey::DailyIndex(country, date))
@@ -198,10 +248,14 @@ impl KovaraIndex {
     /// The window a stored daily index value came from, if it was written
     /// through [`Self::set_daily_index_windowed`].
     ///
-    /// `None` for a value written through [`Self::set_daily_index`], which
-    /// carries no window at all. That distinction is the point: an index entry
-    /// with no window cannot be re-checked for staleness later.
+    /// `None` for an unsupported `country` identifier, a value written through
+    /// [`Self::set_daily_index`] (which carries no window), or an unknown key.
+    /// That last distinction is the point: an index entry with no window cannot
+    /// be re-checked for staleness later.
     pub fn get_daily_window(env: Env, country: Symbol, date: u64) -> Option<(u64, u64)> {
+        if !registry::is_supported_country(&env, &country) {
+            return None;
+        }
         env.storage()
             .persistent()
             .get(&DataKey::DailyWindow(country, date))
@@ -222,6 +276,7 @@ impl KovaraIndex {
     /// write, so the existing value and window stay byte-for-byte unchanged.
     ///
     /// # Errors
+    /// * [`Error::InvalidCountry`] — `country` is not in the supported registry.
     /// * [`Error::InvalidDate`] — `date == 0`.
     /// * [`Error::InvalidWindow`] — `valid_until <= valid_from`.
     /// * [`Error::NotYetValid`] — `query_ts < valid_from`.
@@ -238,6 +293,9 @@ impl KovaraIndex {
         query_ts: u64,
     ) -> Result<(), Error> {
         // 1. Pure predicates over the arguments, before auth and before storage.
+        if !registry::is_supported_country(&env, &country) {
+            return Err(Error::InvalidCountry);
+        }
         if date == 0 {
             return Err(Error::InvalidDate);
         }
@@ -289,16 +347,19 @@ impl KovaraIndex {
     /// `query_ts`.
     ///
     /// The read-side gate, for a caller that wants the same freshness
-    /// guarantee the write side enforced. `None` covers three cases the caller
+    /// guarantee the write side enforced. `None` covers four cases the caller
     /// can distinguish with [`Self::get_daily_window`] and [`Self::get_daily_index`]:
-    /// no entry, an entry written without a window, and an entry whose window
-    /// has expired.
+    /// an unsupported country, no entry, an entry written without a window, and
+    /// an entry whose window has expired.
     pub fn get_fresh_daily_index(
         env: Env,
         country: Symbol,
         date: u64,
         query_ts: u64,
     ) -> Option<i128> {
+        if !registry::is_supported_country(&env, &country) {
+            return None;
+        }
         let (valid_from, valid_until) = Self::get_daily_window(env.clone(), country.clone(), date)?;
         if !Self::is_fresh(valid_from, valid_until, query_ts) {
             return None;
@@ -345,6 +406,7 @@ impl KovaraIndex {
     /// top without changing this authorization boundary.
     ///
     /// # Errors
+    /// * [`Error::InvalidCountry`] — `country` is not in the supported registry.
     /// * [`Error::InvalidDate`] — `date == 0`.
     /// * [`Error::CorrectionAuthorityNotConfigured`] — no authority was set.
     /// * [`Error::Unauthorized`] — `authority` is not the configured one.
@@ -358,6 +420,9 @@ impl KovaraIndex {
         reason: soroban_sdk::String,
     ) -> Result<(), Error> {
         // 1. Pure checks, before auth and before any write.
+        if !registry::is_supported_country(&env, &country) {
+            return Err(Error::InvalidCountry);
+        }
         if date == 0 {
             return Err(Error::InvalidDate);
         }
@@ -491,6 +556,7 @@ impl KovaraIndex {
     /// and from the one-shot correction authority. Records a correction revision.
     ///
     /// # Errors
+    /// * [`Error::InvalidCountry`] — `country` is not in the supported registry.
     /// * [`Error::InvalidDate`], [`Error::AdminNotConfigured`],
     ///   [`Error::Unauthorized`], [`Error::NotFound`].
     pub fn admin_correct_daily_index(
@@ -500,6 +566,11 @@ impl KovaraIndex {
         date: u64,
         value: i128,
     ) -> Result<(), Error> {
+        // The registry guard is first: an unsupported country is rejected
+        // before auth and before any storage read or write.
+        if !registry::is_supported_country(&env, &country) {
+            return Err(Error::InvalidCountry);
+        }
         if date == 0 {
             return Err(Error::InvalidDate);
         }
@@ -522,15 +593,27 @@ impl KovaraIndex {
     }
 
     /// Number of revisions recorded for `(country, date)`.
+    ///
+    /// An unsupported `country` has no revisions, so it reads as `0` — the
+    /// same answer as a supported country/date that was never published.
     pub fn get_revision_count(env: Env, country: Symbol, date: u64) -> u32 {
+        if !registry::is_supported_country(&env, &country) {
+            return 0;
+        }
         env.storage()
             .persistent()
             .get(&DataKey::RevisionCount(country, date))
             .unwrap_or(0)
     }
 
-    /// Revision `index` (0 = first publication); `None` when out of bounds.
+    /// Revision `index` (0 = first publication).
+    ///
+    /// `None` for an unsupported `country`, an out-of-bounds index, or a
+    /// country/date that has no revisions.
     pub fn get_revision(env: Env, country: Symbol, date: u64, index: u32) -> Option<Revision> {
+        if !registry::is_supported_country(&env, &country) {
+            return None;
+        }
         env.storage()
             .persistent()
             .get(&DataKey::Revision(country, date, index))
