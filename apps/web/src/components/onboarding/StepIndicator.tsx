@@ -30,12 +30,19 @@ export function StepIndicator({
     state === "connected_no_profile" && funded ? 3 : stepIndex(state);
 
   return (
-    <div className="flex items-center justify-center gap-0 w-full max-w-sm mx-auto mb-8">
+    <ol
+      aria-label="Onboarding progress"
+      className="flex items-center justify-center gap-0 w-full max-w-sm mx-auto mb-8"
+    >
       {STEPS.map((step, i) => {
         const done = i < current;
         const active = i === current;
         return (
-          <div key={step.id} className="flex items-center flex-1">
+          <li
+            key={step.id}
+            aria-current={active ? "step" : undefined}
+            className="flex items-center flex-1"
+          >
             <div className="flex flex-col items-center flex-1">
               <div
                 className={[
@@ -56,6 +63,7 @@ export function StepIndicator({
                 ].join(" ")}
               >
                 {step.label}
+                {done && <span className="sr-only"> (completed)</span>}
               </span>
             </div>
             {i < STEPS.length - 1 && (
@@ -66,9 +74,9 @@ export function StepIndicator({
                 ].join(" ")}
               />
             )}
-          </div>
+          </li>
         );
       })}
-    </div>
+    </ol>
   );
 }

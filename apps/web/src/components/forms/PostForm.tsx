@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { validatePostContent, sanitisePostContent, POST_MAX_CHARS } from "@/lib/validate";
 import { FieldError } from "./FieldError";
+import { useWalletContext } from "@/components/WalletProvider";
 
 interface PostFormProps {
   /** Called with sanitised content when the form is valid and submitted. */
@@ -14,6 +15,7 @@ export function PostForm({ onSubmit, disabled = false }: PostFormProps) {
   const [content, setContent] = useState("");
   const [error, setError] = useState<string | undefined>();
   const [submitting, setSubmitting] = useState(false);
+  const { address, validateNetwork, confirmAccount } = useWalletContext();
 
   const remaining = POST_MAX_CHARS - content.length;
   const overLimit = remaining < 0;
@@ -32,11 +34,22 @@ export function PostForm({ onSubmit, disabled = false }: PostFormProps) {
       setError(result.error);
       return;
     }
+    if (!validateNetwork()) {
+      setError("Switch your wallet to the correct network before posting.");
+      return;
+    }
     setSubmitting(true);
     try {
       await onSubmit(sanitised);
+      // Keep the draft unless the same wallet is still connected.
+      if (!(await confirmAccount(address))) {
+        setError("Your wallet disconnected, so this post is not confirmed. Check before retrying.");
+        return;
+      }
       setContent("");
       setError(undefined);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to publish.");
     } finally {
       setSubmitting(false);
     }

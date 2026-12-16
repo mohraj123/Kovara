@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useOnboardingWallet } from "@/hooks/useWallet";
 import { StepIndicator } from "./StepIndicator";
 import { NotInstalledState } from "./NotInstalledState";
@@ -14,6 +14,17 @@ export function OnboardingFlow() {
 
   const funded = wallet.balance !== null && parseFloat(wallet.balance) > 0;
   const showFund = state === "connected_no_profile" && !funded && !skipFund;
+
+  // Move focus to the new step so keyboard and screen reader users follow it.
+  const cardRef = useRef<HTMLDivElement>(null);
+  const step = `${state}:${showFund}`;
+  const previousStep = useRef(step);
+  useEffect(() => {
+    if (previousStep.current === step) return;
+    const wasLoading = previousStep.current.startsWith("loading");
+    previousStep.current = step;
+    if (!wasLoading) cardRef.current?.focus();
+  }, [step]);
 
   function renderStep() {
     switch (state) {
@@ -58,7 +69,13 @@ export function OnboardingFlow() {
       {state !== "loading" && <StepIndicator state={state} balance={wallet.balance} />}
 
       {/* State card */}
-      <div className="w-full max-w-sm bg-[var(--muted)] border border-[var(--border)] rounded-2xl p-8 shadow-xl">
+      <div
+        ref={cardRef}
+        tabIndex={-1}
+        role="group"
+        aria-label="Current onboarding step"
+        aria-live="polite"
+        className="w-full max-w-sm bg-[var(--muted)] border border-[var(--border)] rounded-2xl p-8 shadow-xl">
         {renderStep()}
       </div>
     </div>

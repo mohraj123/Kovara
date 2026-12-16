@@ -20,10 +20,58 @@ import { createPostOnChain } from "@/lib/createPost";
  * expose the Publish action to a disconnected user.
  */
 export function PostComposer() {
-  const { address, connected, connect, provider, availableProviders, setProvider } = useWallet();
+  const {
+    address,
+    connected,
+    connect,
+    provider,
+    availableProviders,
+    setProvider,
+    validateNetwork,
+    confirmAccount,
+  } = useWallet();
   const [content, setContent] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const onChange = useCallback(
+    (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+      setContent(e.target.value);
+      if (error) setError(null);
+    },
+    [error]
+  );
+
+  const onSubmit = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      const sanitised = sanitisePostContent(content);
+      const result = validatePostContent(sanitised);
+      if (!result.valid) {
+        setError(result.error ?? "Invalid post content.");
+        return;
+      }
+      if (!validateNetwork()) {
+        setError("Switch your wallet to the correct network before posting.");
+        return;
+      }
+      setSubmitting(true);
+      try {
+        await createPostOnChain(sanitised);
+        if (!(await confirmAccount(address))) {
+          setError("Your wallet disconnected, so this post is not confirmed. Check before retrying.");
+          return;
+        }
+        setContent("");
+        setError(null);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to publish.");
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [content, address, validateNetwork, confirmAccount]
+  );
 
   // Wallet-gated short-circuit — see #122.
   // Mirrors the pattern in `packages/web/app/components/CreatePost.tsx`.
@@ -73,37 +121,6 @@ export function PostComposer() {
   const overLimit = content.length > POST_MAX_CHARS;
   const empty = trimmedLength === 0;
   const disabled = empty || overLimit || submitting;
-
-  const onChange = useCallback(
-    (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-      setContent(e.target.value);
-      if (error) setError(null);
-    },
-    [error]
-  );
-
-  const onSubmit = useCallback(
-    async (e: React.FormEvent) => {
-      e.preventDefault();
-      const sanitised = sanitisePostContent(content);
-      const result = validatePostContent(sanitised);
-      if (!result.valid) {
-        setError(result.error ?? "Invalid post content.");
-        return;
-      }
-      setSubmitting(true);
-      try {
-        await createPostOnChain(sanitised);
-        setContent("");
-        setError(null);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to publish.");
-      } finally {
-        setSubmitting(false);
-      }
-    },
-    [content]
-  );
 
   const remaining = POST_MAX_CHARS - content.length;
 
