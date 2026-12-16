@@ -5,7 +5,11 @@
 //! explicitly configured correction authority.
 
 use kovara_index::{Error, KovaraIndex, KovaraIndexClient};
-use soroban_sdk::{testutils::Address as _, Address, Env, Symbol};
+use soroban_sdk::{testutils::Address as _, Address, Env, String, Symbol};
+
+fn fix(env: &Env) -> String {
+    String::from_str(env, "data fix")
+}
 
 fn setup(env: &Env) -> (KovaraIndexClient<'_>, Address, Address) {
     env.mock_all_auths();
@@ -119,7 +123,7 @@ fn authorized_correction_replaces_only_the_value() {
     client.set_daily_index_windowed(&updater, &country, &7, &10_000, &1_000, &2_000, &1_500);
 
     assert_eq!(
-        client.try_correct_daily_index(&authority, &country, &7, &10_050),
+        client.try_correct_daily_index(&authority, &country, &7, &10_050, &fix(&env)),
         Ok(Ok(()))
     );
     assert_eq!(client.get_daily_index(&country, &7), Some(10_050));
@@ -133,7 +137,7 @@ fn authorized_correction_replaces_only_the_value() {
     );
     // The authority can correct again if a further mistake is found.
     assert_eq!(
-        client.try_correct_daily_index(&authority, &country, &7, &10_100),
+        client.try_correct_daily_index(&authority, &country, &7, &10_100, &fix(&env)),
         Ok(Ok(()))
     );
     assert_eq!(client.get_daily_index(&country, &7), Some(10_100));
@@ -149,7 +153,7 @@ fn unauthorized_and_invalid_corrections_are_rejected() {
 
     // A brand-new contract has no authority: history is immutable by default.
     assert_eq!(
-        client.try_correct_daily_index(&authority, &country, &1, &11_000),
+        client.try_correct_daily_index(&authority, &country, &1, &11_000, &fix(&env)),
         Err(Ok(Error::CorrectionAuthorityNotConfigured))
     );
 
@@ -158,19 +162,19 @@ fn unauthorized_and_invalid_corrections_are_rejected() {
     // A different address cannot correct, even with all auths mocked.
     let intruder = Address::generate(&env);
     assert_eq!(
-        client.try_correct_daily_index(&intruder, &country, &1, &12_000),
+        client.try_correct_daily_index(&intruder, &country, &1, &12_000, &fix(&env)),
         Err(Ok(Error::Unauthorized))
     );
 
     // An unpublished record has nothing to correct.
     assert_eq!(
-        client.try_correct_daily_index(&authority, &country, &2, &13_000),
+        client.try_correct_daily_index(&authority, &country, &2, &13_000, &fix(&env)),
         Err(Ok(Error::NotFound))
     );
 
     // Zero dates stay invalid on the correction path too.
     assert_eq!(
-        client.try_correct_daily_index(&authority, &country, &0, &14_000),
+        client.try_correct_daily_index(&authority, &country, &0, &14_000, &fix(&env)),
         Err(Ok(Error::InvalidDate))
     );
 
