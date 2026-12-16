@@ -52,6 +52,25 @@
 //!
 //! The predicate itself is [`KovaraIndex::is_fresh`], a pure view, so a caller
 //! can ask the question without submitting a transaction.
+//!
+//! # Accepted ranges (all bounds inclusive)
+//!
+//! | Input                         | Range                                         |
+//! |-------------------------------|-----------------------------------------------|
+//! | daily value (publish/correct) | `KVI_MIN..=KVI_MAX`                           |
+//! | correction reason (bytes)     | `CORRECTION_REASON_MIN_LEN..=CORRECTION_REASON_MAX_LEN` |
+//! | component weight (bps)        | `MIN_WEIGHT_BPS..=MAX_WEIGHT_BPS`, sum = `WEIGHT_SCALE` |
+//! | weighted components           | `1..=MAX_WEIGHTED_COMPONENTS`                 |
+//! | confidence (bps)              | `0..=MAX_CONFIDENCE_BPS`                      |
+//! | source count                  | `1..`                                         |
+//!
+//! # Delayed updater rotation
+//!
+//! Replacing the active updater is two-step: the admin nominates with
+//! [`KovaraIndex::rotate_updater`], and the nominee calls
+//! [`KovaraIndex::accept_updater_rotation`] no earlier than
+//! [`UPDATER_ROTATION_DELAY`] seconds later. Until that valid acceptance the
+//! active updater remains in control and the nominee cannot publish.
 
 use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Symbol};
 
@@ -87,6 +106,44 @@ pub mod registry {
 /// Represents 1 000 000.00000000 — one million units.
 /// Values above this ceiling are rejected as out-of-range.
 pub const KVI_MAX: i128 = 100_000_000_000_000; // 1 000 000 × 10^8
+
+/// Smallest accepted KVI value. Daily values are strictly positive, so the
+/// accepted range for every publication *and* correction path is
+/// `KVI_MIN..=KVI_MAX`, both ends inclusive.
+pub const KVI_MIN: i128 = 1;
+
+/// Minimum length, in bytes, of a correction reason (CT-36). A correction with
+/// an empty reason would leave the audit trail unable to say *why* a published
+/// value changed, so it is refused.
+pub const CORRECTION_REASON_MIN_LEN: u32 = 1;
+
+/// Maximum length, in bytes, of a correction reason (CT-36). Bounds the
+/// storage cost of each revision entry. The accepted range is
+/// `CORRECTION_REASON_MIN_LEN..=CORRECTION_REASON_MAX_LEN`, both inclusive.
+pub const CORRECTION_REASON_MAX_LEN: u32 = 256;
+
+/// Delay, in ledger-timestamp seconds, between an updater rotation being
+/// nominated and the nominee being allowed to accept it (CT-35). Until a valid
+/// acceptance the active updater keeps publishing and the nominee cannot.
+pub const UPDATER_ROTATION_DELAY: u64 = 86_400; // 24 hours
+
+/// Fixed-point scale for component weights, in basis points (CT-31). The
+/// weights of a weighted aggregation must sum to exactly this value.
+pub const WEIGHT_SCALE: u32 = 10_000;
+
+/// Smallest accepted component weight, in basis points (inclusive). A zero
+/// weight would silently drop a component, so it is refused instead.
+pub const MIN_WEIGHT_BPS: u32 = 1;
+
+/// Largest accepted component weight, in basis points (inclusive).
+pub const MAX_WEIGHT_BPS: u32 = WEIGHT_SCALE;
+
+/// Most components accepted by one weighted aggregation (inclusive).
+pub const MAX_WEIGHTED_COMPONENTS: u32 = 32;
+
+/// Largest accepted confidence score, in basis points (CT-32). `10_000` means
+/// full confidence; the accepted range is `0..=MAX_CONFIDENCE_BPS`.
+pub const MAX_CONFIDENCE_BPS: u32 = 10_000;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -126,6 +183,61 @@ pub enum Error {
     AdminNotConfigured = 20,
     /// An admin has already been configured; the role is one-shot.
     AdminAlreadyConfigured = 21,
+    /// A correction reason is shorter than [`CORRECTION_REASON_MIN_LEN`] bytes.
+    ReasonTooShort = 24,
+    /// A correction reason is longer than [`CORRECTION_REASON_MAX_LEN`] bytes.
+    ReasonTooLong = 25,
+    /// No updater rotation is pending, so there is nothing to accept or cancel.
+    NoPendingRotation = 26,
+    /// The nominee tried to accept before [`UPDATER_ROTATION_DELAY`] elapsed.
+    RotationDelayNotElapsed = 27,
+    /// No updater is configured yet, so there is nothing to rotate away from;
+    /// use `set_updater` for the initial configuration.
+    UpdaterNotConfigured = 28,
+    /// An updater is already configured; replacing it requires the delayed
+    /// rotation flow so the active updater stays in control until acceptance.
+    UpdaterAlreadyConfigured = 29,
+    /// A weighted aggregation was given no components.
+    EmptyComponents = 30,
+    /// The price and weight lists have different lengths.
+    ComponentLengthMismatch = 31,
+    /// More than [`MAX_WEIGHTED_COMPONENTS`] components were supplied.
+    TooManyComponents = 32,
+    /// A weight is outside `MIN_WEIGHT_BPS..=MAX_WEIGHT_BPS`.
+    WeightOutOfRange = 33,
+    /// The weights do not sum to exactly [`WEIGHT_SCALE`].
+    WeightSumMismatch = 34,
+    /// A confidence score is above [`MAX_CONFIDENCE_BPS`].
+    InvalidConfidence = 35,
+    /// A publication claims zero contributing sources.
+    InvalidSourceCount = 36,
+}
+
+/// A nominated updater rotation waiting for acceptance (CT-35).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingUpdater {
+    /// The address that may accept the rotation.
+    pub updater: Address,
+    /// Earliest ledger timestamp at which the nominee may accept.
+    pub effective_at: u64,
+}
+
+/// Confidence metadata attached to a daily value at its first publication
+/// (CT-32). Write-once: no path, corrections included, ever rewrites it.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexMetadata {
+    /// Confidence in the published value, `0..=MAX_CONFIDENCE_BPS`.
+    pub confidence_bps: u32,
+    /// Number of independent sources aggregated into the value, at least 1.
+    pub source_count: u32,
+    /// The updater that published the value.
+    pub publisher: Address,
+    /// Ledger sequence of the initial publication.
+    pub ledger: u32,
+    /// Ledger timestamp of the initial publication.
+    pub timestamp: u64,
 }
 
 /// One entry in the append-only revision log of a `(country, date)` value.
@@ -161,6 +273,10 @@ pub enum DataKey {
     RevisionCount(Symbol, u64),
     /// `(country, date, index)` → revision entry.
     Revision(Symbol, u64, u32),
+    /// A nominated updater rotation awaiting acceptance.
+    PendingUpdater,
+    /// `(country, date)` → confidence metadata from the initial publication.
+    DailyMetadata(Symbol, u64),
 }
 
 #[contract]
@@ -192,12 +308,7 @@ impl KovaraIndex {
         if date == 0 {
             return Err(Error::InvalidDate);
         }
-        if value <= 0 {
-            return Err(Error::NonPositiveValue);
-        }
-        if value > KVI_MAX {
-            return Err(Error::IndexValueTooHigh);
-        }
+        Self::check_value(value)?;
         let key = DataKey::DailyIndex(country, date);
         if env.storage().persistent().has(&key) {
             return Err(Error::DuplicateWrite);
@@ -308,12 +419,7 @@ impl KovaraIndex {
         if query_ts >= valid_until {
             return Err(Error::StaleSubmission);
         }
-        if value <= 0 {
-            return Err(Error::NonPositiveValue);
-        }
-        if value > KVI_MAX {
-            return Err(Error::IndexValueTooHigh);
-        }
+        Self::check_value(value)?;
         let key = DataKey::DailyIndex(country.clone(), date);
         if env.storage().persistent().has(&key) {
             return Err(Error::DuplicateWrite);
@@ -402,12 +508,21 @@ impl KovaraIndex {
     ///
     /// The validity window recorded by a windowed publication is left intact:
     /// a correction fixes the value, not the observation window it came from.
-    /// A future correction-history issue can layer reason/old-value records on
-    /// top without changing this authorization boundary.
+    /// Confidence metadata recorded at the initial publication is likewise
+    /// left untouched.
+    ///
+    /// # Accepted ranges
+    /// * `value` — `KVI_MIN..=KVI_MAX`, the same range as a first publication.
+    /// * `reason` — `CORRECTION_REASON_MIN_LEN..=CORRECTION_REASON_MAX_LEN`
+    ///   bytes (UTF-8 length, not characters), both ends inclusive.
     ///
     /// # Errors
     /// * [`Error::InvalidCountry`] — `country` is not in the supported registry.
     /// * [`Error::InvalidDate`] — `date == 0`.
+    /// * [`Error::NonPositiveValue`] / [`Error::IndexValueTooHigh`] — `value`
+    ///   is outside `KVI_MIN..=KVI_MAX`.
+    /// * [`Error::ReasonTooShort`] / [`Error::ReasonTooLong`] — `reason` is
+    ///   outside the accepted length range.
     /// * [`Error::CorrectionAuthorityNotConfigured`] — no authority was set.
     /// * [`Error::Unauthorized`] — `authority` is not the configured one.
     /// * [`Error::NotFound`] — no published value exists for this country/date.
@@ -426,6 +541,8 @@ impl KovaraIndex {
         if date == 0 {
             return Err(Error::InvalidDate);
         }
+        Self::check_value(value)?;
+        Self::check_reason(&reason)?;
         let configured: Address = env
             .storage()
             .instance()
@@ -450,10 +567,38 @@ impl KovaraIndex {
 // ── Updater authorization, rotation, revisions, admin correction ────────────
 
 impl KovaraIndex {
+    /// The single accepted range for a daily value: `KVI_MIN..=KVI_MAX`.
+    fn check_value(value: i128) -> Result<(), Error> {
+        if value < KVI_MIN {
+            return Err(Error::NonPositiveValue);
+        }
+        if value > KVI_MAX {
+            return Err(Error::IndexValueTooHigh);
+        }
+        Ok(())
+    }
+
+    /// Correction reasons must be
+    /// `CORRECTION_REASON_MIN_LEN..=CORRECTION_REASON_MAX_LEN` bytes long.
+    fn check_reason(reason: &soroban_sdk::String) -> Result<(), Error> {
+        let len = reason.len();
+        if len < CORRECTION_REASON_MIN_LEN {
+            return Err(Error::ReasonTooShort);
+        }
+        if len > CORRECTION_REASON_MAX_LEN {
+            return Err(Error::ReasonTooLong);
+        }
+        Ok(())
+    }
+
     /// With no updater configured, publication stays open (legacy behaviour);
     /// once configured, only that address may publish.
     fn check_updater(env: &Env, updater: &Address) -> Result<(), Error> {
-        match env.storage().instance().get::<_, Address>(&DataKey::Updater) {
+        match env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::Updater)
+        {
             Some(configured) if configured != *updater => Err(Error::Unauthorized),
             _ => Ok(()),
         }
@@ -521,11 +666,21 @@ impl KovaraIndex {
         env.storage().instance().get(&DataKey::Admin)
     }
 
-    /// Admin sets the updater allowed to publish daily values. Emits `upd_set`.
+    /// Admin sets the *initial* updater allowed to publish daily values.
+    /// Emits `upd_set`.
+    ///
+    /// One-shot: once an updater is active it can only be replaced through the
+    /// delayed rotation flow ([`Self::rotate_updater`] then
+    /// [`Self::accept_updater_rotation`]), so this cannot be used to bypass
+    /// the rotation delay.
     ///
     /// # Errors
     /// * [`Error::AdminNotConfigured`] / [`Error::Unauthorized`].
+    /// * [`Error::UpdaterAlreadyConfigured`] — an updater is already active.
     pub fn set_updater(env: Env, admin: Address, updater: Address) -> Result<(), Error> {
+        if env.storage().instance().has(&DataKey::Updater) {
+            return Err(Error::UpdaterAlreadyConfigured);
+        }
         Self::require_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Updater, &updater);
         env.events()
@@ -538,24 +693,109 @@ impl KovaraIndex {
         env.storage().instance().get(&DataKey::Updater)
     }
 
-    /// Admin rotates the updater. The old updater immediately loses access.
-    /// Emits `upd_rot` with `(old, new)`.
+    /// Admin nominates a new updater (CT-35: delayed rotation).
+    ///
+    /// Nothing changes hands yet: the active updater keeps publishing and the
+    /// nominee is refused until it calls [`Self::accept_updater_rotation`] at
+    /// or after `now + UPDATER_ROTATION_DELAY`. A new nomination replaces any
+    /// pending one and restarts the delay. Emits `upd_prop` with
+    /// `(current, nominee, effective_at)`.
     ///
     /// # Errors
     /// * [`Error::AdminNotConfigured`] / [`Error::Unauthorized`].
+    /// * [`Error::UpdaterNotConfigured`] — no active updater to rotate from.
     pub fn rotate_updater(env: Env, admin: Address, new_updater: Address) -> Result<(), Error> {
         Self::require_admin(&env, &admin)?;
+        let current: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Updater)
+            .ok_or(Error::UpdaterNotConfigured)?;
+        let effective_at = env
+            .ledger()
+            .timestamp()
+            .saturating_add(UPDATER_ROTATION_DELAY);
+        env.storage().instance().set(
+            &DataKey::PendingUpdater,
+            &PendingUpdater {
+                updater: new_updater.clone(),
+                effective_at,
+            },
+        );
+        env.events().publish(
+            (soroban_sdk::symbol_short!("upd_prop"),),
+            (current, new_updater, effective_at),
+        );
+        Ok(())
+    }
+
+    /// The nominee accepts a pending rotation and becomes the active updater.
+    ///
+    /// A valid acceptance requires all of: a pending nomination, the caller
+    /// being exactly the nominee, the ledger timestamp being at or after
+    /// `effective_at`, and the nominee's signature. Any failure leaves the
+    /// active updater in control and the nomination in place.
+    /// Emits `upd_rot` with `(old, new)`.
+    ///
+    /// # Errors
+    /// * [`Error::NoPendingRotation`] — nothing has been nominated.
+    /// * [`Error::Unauthorized`] — the caller is not the nominee.
+    /// * [`Error::RotationDelayNotElapsed`] — accepted too early.
+    pub fn accept_updater_rotation(env: Env, new_updater: Address) -> Result<(), Error> {
+        let pending: PendingUpdater = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpdater)
+            .ok_or(Error::NoPendingRotation)?;
+        if pending.updater != new_updater {
+            return Err(Error::Unauthorized);
+        }
+        if env.ledger().timestamp() < pending.effective_at {
+            return Err(Error::RotationDelayNotElapsed);
+        }
+        new_updater.require_auth();
         let old: Option<Address> = env.storage().instance().get(&DataKey::Updater);
-        env.storage().instance().set(&DataKey::Updater, &new_updater);
+        env.storage()
+            .instance()
+            .set(&DataKey::Updater, &new_updater);
+        env.storage().instance().remove(&DataKey::PendingUpdater);
         env.events()
             .publish((soroban_sdk::symbol_short!("upd_rot"),), (old, new_updater));
         Ok(())
     }
 
+    /// Admin withdraws a pending nomination; the active updater is unchanged.
+    /// Emits `upd_cncl` with the withdrawn nominee.
+    ///
+    /// # Errors
+    /// * [`Error::AdminNotConfigured`] / [`Error::Unauthorized`].
+    /// * [`Error::NoPendingRotation`] — nothing to cancel.
+    pub fn cancel_updater_rotation(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        let pending: PendingUpdater = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpdater)
+            .ok_or(Error::NoPendingRotation)?;
+        env.storage().instance().remove(&DataKey::PendingUpdater);
+        env.events()
+            .publish((soroban_sdk::symbol_short!("upd_cncl"),), pending.updater);
+        Ok(())
+    }
+
+    /// The pending updater nomination, if any.
+    pub fn get_pending_updater(env: Env) -> Option<PendingUpdater> {
+        env.storage().instance().get(&DataKey::PendingUpdater)
+    }
+
     /// Admin correction path: distinct from the updater (who can only publish)
     /// and from the one-shot correction authority. Records a correction revision.
     ///
+    /// `value` must be in `KVI_MIN..=KVI_MAX`, like every other write path.
+    ///
     /// # Errors
+    /// * [`Error::InvalidDate`], [`Error::NonPositiveValue`],
+    ///   [`Error::IndexValueTooHigh`], [`Error::AdminNotConfigured`],
     /// * [`Error::InvalidCountry`] — `country` is not in the supported registry.
     /// * [`Error::InvalidDate`], [`Error::AdminNotConfigured`],
     ///   [`Error::Unauthorized`], [`Error::NotFound`].
@@ -574,17 +814,20 @@ impl KovaraIndex {
         if date == 0 {
             return Err(Error::InvalidDate);
         }
+        Self::check_value(value)?;
         let key = DataKey::DailyIndex(country, date);
-        if !env.storage().persistent().has(&key) {
-            return Err(Error::NotFound);
-        }
+        let old_value: i128 = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NotFound)?;
         Self::require_admin(&env, &admin)?;
         env.storage().persistent().set(&key, &value);
         Self::push_revision(
             &env,
             &key,
             value,
-            0,
+            old_value,
             &soroban_sdk::String::from_str(&env, ""),
             &admin,
             true,
@@ -617,6 +860,145 @@ impl KovaraIndex {
         env.storage()
             .persistent()
             .get(&DataKey::Revision(country, date, index))
+    }
+}
+
+// ── Weighted aggregation (CT-31) and confidence metadata (CT-32) ────────────
+
+#[contractimpl]
+impl KovaraIndex {
+    /// # Weighted average of component prices
+    ///
+    /// Pure view: no storage, no auth.
+    ///
+    /// ## Weight bounds
+    /// * `1..=MAX_WEIGHTED_COMPONENTS` components, with `prices` and
+    ///   `weights` the same length.
+    /// * Each weight in `MIN_WEIGHT_BPS..=MAX_WEIGHT_BPS` basis points
+    ///   (a zero weight is refused rather than silently dropping a component).
+    /// * Weights sum to exactly [`WEIGHT_SCALE`] (`10_000` bps = 100 %).
+    /// * Each price in `KVI_MIN..=KVI_MAX`.
+    ///
+    /// ## Rounding rule
+    /// Round half up on the basis-point quotient:
+    ///
+    /// ```text
+    /// index = (Σ priceᵢ · weightᵢ + WEIGHT_SCALE / 2) / WEIGHT_SCALE
+    /// ```
+    ///
+    /// A fractional part of exactly one half rounds up; anything below rounds
+    /// down. Because the result is a weighted average of in-range prices it is
+    /// always in `KVI_MIN..=KVI_MAX`; it is re-checked anyway. The intermediate
+    /// sum is at most `KVI_MAX · WEIGHT_SCALE` = 10¹⁸, well inside `i128`.
+    ///
+    /// # Errors
+    /// * [`Error::EmptyComponents`], [`Error::ComponentLengthMismatch`],
+    ///   [`Error::TooManyComponents`], [`Error::WeightOutOfRange`],
+    ///   [`Error::WeightSumMismatch`], [`Error::NonPositiveValue`],
+    ///   [`Error::IndexValueTooHigh`].
+    pub fn compute_weighted_index(
+        prices: soroban_sdk::Vec<i128>,
+        weights: soroban_sdk::Vec<u32>,
+    ) -> Result<i128, Error> {
+        if prices.is_empty() {
+            return Err(Error::EmptyComponents);
+        }
+        if prices.len() != weights.len() {
+            return Err(Error::ComponentLengthMismatch);
+        }
+        if prices.len() > MAX_WEIGHTED_COMPONENTS {
+            return Err(Error::TooManyComponents);
+        }
+        let mut weight_sum: u32 = 0;
+        let mut weighted_sum: i128 = 0;
+        for (price, weight) in prices.iter().zip(weights.iter()) {
+            if !(MIN_WEIGHT_BPS..=MAX_WEIGHT_BPS).contains(&weight) {
+                return Err(Error::WeightOutOfRange);
+            }
+            Self::check_value(price)?;
+            weight_sum += weight;
+            weighted_sum += price * weight as i128;
+        }
+        if weight_sum != WEIGHT_SCALE {
+            return Err(Error::WeightSumMismatch);
+        }
+        let scale = WEIGHT_SCALE as i128;
+        let index = (weighted_sum + scale / 2) / scale;
+        Self::check_value(index)?;
+        Ok(index)
+    }
+
+    /// Aggregate component prices with [`Self::compute_weighted_index`] and
+    /// publish the result through [`Self::set_daily_index`] (same updater
+    /// check, write-once rule and revision log). Returns the published value.
+    ///
+    /// # Errors
+    /// Everything [`Self::compute_weighted_index`] and
+    /// [`Self::set_daily_index`] return.
+    pub fn set_daily_index_weighted(
+        env: Env,
+        updater: Address,
+        country: Symbol,
+        date: u64,
+        prices: soroban_sdk::Vec<i128>,
+        weights: soroban_sdk::Vec<u32>,
+    ) -> Result<i128, Error> {
+        let value = Self::compute_weighted_index(prices, weights)?;
+        Self::set_daily_index(env, updater, country, date, value)?;
+        Ok(value)
+    }
+
+    /// Publish a daily value together with its confidence metadata (CT-32).
+    ///
+    /// The metadata is captured once, with the initial publication, and is
+    /// immutable from then on: there is no setter, a duplicate publication is
+    /// refused before any write, and neither correction path touches it. Each
+    /// later revision is appended to the revision log without rewriting the
+    /// metadata or earlier revisions.
+    ///
+    /// # Accepted ranges
+    /// * `confidence_bps` — `0..=MAX_CONFIDENCE_BPS`.
+    /// * `source_count` — at least `1`.
+    /// * `value` — `KVI_MIN..=KVI_MAX`.
+    ///
+    /// # Errors
+    /// * [`Error::InvalidConfidence`], [`Error::InvalidSourceCount`], plus
+    ///   everything [`Self::set_daily_index`] returns.
+    pub fn set_daily_index_with_metadata(
+        env: Env,
+        updater: Address,
+        country: Symbol,
+        date: u64,
+        value: i128,
+        confidence_bps: u32,
+        source_count: u32,
+    ) -> Result<(), Error> {
+        if confidence_bps > MAX_CONFIDENCE_BPS {
+            return Err(Error::InvalidConfidence);
+        }
+        if source_count == 0 {
+            return Err(Error::InvalidSourceCount);
+        }
+        Self::set_daily_index(env.clone(), updater.clone(), country.clone(), date, value)?;
+        env.storage().persistent().set(
+            &DataKey::DailyMetadata(country, date),
+            &IndexMetadata {
+                confidence_bps,
+                source_count,
+                publisher: updater,
+                ledger: env.ledger().sequence(),
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Confidence metadata recorded at the initial publication, if the value
+    /// was published through [`Self::set_daily_index_with_metadata`].
+    pub fn get_daily_metadata(env: Env, country: Symbol, date: u64) -> Option<IndexMetadata> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::DailyMetadata(country, date))
     }
 }
 
