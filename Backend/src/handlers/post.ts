@@ -10,6 +10,11 @@ export interface PostDeletedEvent {
   post_id: bigint;
   author: string;
 }
+
+export interface PostRestoredEvent {
+  post_id: bigint;
+  author: string;
+}
  // const applied = await getAppliedMigrations(pool);
 /**
  * Handle a Follow event.
@@ -183,6 +188,42 @@ export async function handlePostDeleted(
   }
 }
 
+/**
+ * Handle PostRestoredEvent.
+ *
+ * Clears a post's soft-delete marker. The update is idempotent: only an
+ * already-deleted post is restored, and repeated deliveries are no-ops.
+ */
+export async function handlePostRestored(
+  pool: Pool,
+  event: PostRestoredEvent,
+  context: PostEventContext
+): Promise<void> {
+  void context;
+  const post_id = validatePostId(event.post_id, "post_id");
+  const author = requireAuthor(event.author);
+
+  const query = `
+    UPDATE posts
+    SET deleted_at = NULL
+    WHERE id = $1 AND author = $2 AND deleted_at IS NOT NULL
+  `;
+  const values = [post_id.toString(), author];
+
+  try {
+    const result = await pool.query(query, values);
+
+    if (result.rowCount === 0) {
+      logger.info(`Post ${post_id} already restored or not found (idempotent skip)`);
+    } else {
+      logger.always(`Post ${post_id} restored by ${author}`);
+    }
+  } catch (error) {
+    logger.error(`Error handling PostRestoredEvent for post ${post_id}:`, error);
+    throw error;
+  }
+}
+
 export async function fetchPostContent(_contractId: string, _postId: bigint): Promise<string> {
   return "";
 }
@@ -211,6 +252,20 @@ export function createMockPostDeletedEvent(
     context: {
       txHash: "0xabcdef1234567890",
       ledgerSeq: 12346,
+      timestamp: new Date(),
+    },
+  };
+}
+
+export function createMockPostRestoredEvent(
+  post_id: bigint = 1n,
+  author: string = "GXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+): { event: PostRestoredEvent; context: PostEventContext } {
+  return {
+    event: { post_id, author },
+    context: {
+      txHash: "0xabcdef1234567890",
+      ledgerSeq: 12347,
       timestamp: new Date(),
     },
   };

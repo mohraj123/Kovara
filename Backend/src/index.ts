@@ -554,6 +554,9 @@ async function dispatchEvent(
     case "post_deleted":
       await (await import("./handlers/post")).handlePostDeleted(pgPool, event as never, context);
       break;
+    case "post_restored":
+      await (await import("./handlers/post")).handlePostRestored(pgPool, event as never, context);
+      break;
     case "like":
       await (await import("./handlers/like")).handleLike(pgPool, event as never, context);
       break;
