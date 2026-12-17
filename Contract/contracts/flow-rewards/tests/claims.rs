@@ -1,4 +1,5 @@
 use kovara_flow_rewards::{Error, FlowRewards, FlowRewardsClient, ROLE_SUBMITTER};
+use soroban_sdk::{testutils::Address as _, vec, Address, Env};
 use soroban_sdk::{testutils::Address as _, Address, Env};
 
 fn setup() -> (Env, FlowRewardsClient<'static>, Address, Address, Address) {
@@ -42,6 +43,22 @@ fn duplicate_claim_is_rejected() {
 }
 
 #[test]
+fn batch_claim_is_atomic_for_duplicate_assets() {
+    let (_env, client, admin, recipient, asset) = setup();
+    let asset2 = Address::generate(&client.env);
+    client.fund_treasury(&admin, &asset2, &100);
+    client.grant(&admin, &recipient, &asset, &ROLE_SUBMITTER, &10, &1);
+    client.grant(&admin, &recipient, &asset2, &ROLE_SUBMITTER, &20, &2);
+
+    let bad = vec![&client.env, (asset.clone(), 5i128), (asset.clone(), 5i128)];
+    assert_eq!(client.try_claim_batch(&recipient, &bad), Err(Ok(Error::DuplicateGrant)));
+    assert_eq!(client.claimable(&recipient, &asset), 10);
+    assert_eq!(client.claimable(&recipient, &asset2), 20);
+
+    let ok = vec![&client.env, (asset.clone(), 5i128), (asset2.clone(), 20i128)];
+    client.claim_batch(&recipient, &ok);
+    assert_eq!(client.claimable(&recipient, &asset), 5);
+    assert_eq!(client.claimable(&recipient, &asset2), 0);
 fn property_reward_accounting_invariants_hold_across_sequences() {
     let env = Env::default();
     env.mock_all_auths();

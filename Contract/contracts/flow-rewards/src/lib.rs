@@ -571,6 +571,57 @@ impl FlowRewards {
         Ok(())
     }
 
+    pub fn claim_batch(
+        env: Env,
+        recipient: Address,
+        claims: Vec<(Address, i128)>,
+    ) -> Result<(), Error> {
+        if claims.is_empty() || claims.len() > MAX_BATCH {
+            return Err(Error::InvalidBatchSize);
+        }
+        recipient.require_auth();
+        extend_instance_ttl(&env);
+
+        let mut seen: Map<Address, bool> = Map::new(&env);
+        let mut total_by_asset: Map<Address, i128> = Map::new(&env);
+        for (asset, amount) in claims.iter() {
+            if amount <= 0 { return Err(Error::InvalidAmount); }
+            if seen.get(asset.clone()).unwrap_or(false) { return Err(Error::DuplicateGrant); }
+            seen.set(asset.clone(), true);
+            let current = total_by_asset.get(asset.clone()).unwrap_or(0);
+            let updated = current.checked_add(amount).ok_or(Error::ArithmeticOverflow)?;
+            if updated > Self::claimable(env.clone(), recipient.clone(), asset.clone()) {
+                return Err(Error::InsufficientClaimable);
+            }
+            total_by_asset.set(asset, updated);
+        }
+
+        for (asset, amount) in claims.iter() {
+            Self::claim(env.clone(), recipient.clone(), asset, amount)?;
+        }
+        Ok(())
+    }
+
+    pub fn claimable_by_asset(env: Env, recipient: Address) -> Vec<(Address, i128)> {
+        extend_instance_ttl(&env);
+        let granted = balances(&env, &DataKey::Granted);
+        let mut out = Vec::new(&env);
+        let keys = granted.keys();
+        let mut i: u32 = 0;
+        let total = keys.len();
+        while i < total {
+            let key = keys.get(i).unwrap();
+            if key.0 == recipient {
+                let amount = Self::claimable(env.clone(), recipient.clone(), key.1.clone());
+                if amount > 0 {
+                    out.push_back((key.1.clone(), amount));
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
     pub fn revoke(env: Env, admin: Address, grant_id: u64) -> Result<i128, Error> {
         Self::revoke_with_code(env, admin, grant_id, REVOCATION_REASON_UNSPECIFIED)
     }
@@ -1058,6 +1109,9 @@ impl FlowRewards {
         env.storage().instance().set(&DataKey::LastGrantId, &last_id);
 
         let record_key = DataKey::GrantRecord(grant_id);
+        env.storage().persistent().set(&record_key, &GrantRecord {
+            recipient: recipient.clone(), asset, amount, claimed: 0, revoked: 0,
+            granted_at: env.ledger().timestamp(),
         let granted_at = env.ledger().timestamp();
         let grant_expires_at: Option<u64> = None;
         let _ = grant_expires_at; // reserved for CT-21-compatible record evolution
@@ -1658,6 +1712,57 @@ impl FlowRewards {
         Ok(())
     }
 
+    pub fn claim_batch(
+        env: Env,
+        recipient: Address,
+        claims: Vec<(Address, i128)>,
+    ) -> Result<(), Error> {
+        if claims.is_empty() || claims.len() > MAX_BATCH {
+            return Err(Error::InvalidBatchSize);
+        }
+        recipient.require_auth();
+        extend_instance_ttl(&env);
+
+        let mut seen: Map<Address, bool> = Map::new(&env);
+        let mut total_by_asset: Map<Address, i128> = Map::new(&env);
+        for (asset, amount) in claims.iter() {
+            if amount <= 0 { return Err(Error::InvalidAmount); }
+            if seen.get(asset.clone()).unwrap_or(false) { return Err(Error::DuplicateGrant); }
+            seen.set(asset.clone(), true);
+            let current = total_by_asset.get(asset.clone()).unwrap_or(0);
+            let updated = current.checked_add(amount).ok_or(Error::ArithmeticOverflow)?;
+            if updated > Self::claimable(env.clone(), recipient.clone(), asset.clone()) {
+                return Err(Error::InsufficientClaimable);
+            }
+            total_by_asset.set(asset, updated);
+        }
+
+        for (asset, amount) in claims.iter() {
+            Self::claim(env.clone(), recipient.clone(), asset, amount)?;
+        }
+        Ok(())
+    }
+
+    pub fn claimable_by_asset(env: Env, recipient: Address) -> Vec<(Address, i128)> {
+        extend_instance_ttl(&env);
+        let granted = balances(&env, &DataKey::Granted);
+        let mut out = Vec::new(&env);
+        let keys = granted.keys();
+        let mut i: u32 = 0;
+        let total = keys.len();
+        while i < total {
+            let key = keys.get(i).unwrap();
+            if key.0 == recipient {
+                let amount = Self::claimable(env.clone(), recipient.clone(), key.1.clone());
+                if amount > 0 {
+                    out.push_back((key.1.clone(), amount));
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
     pub fn revoke(env: Env, admin: Address, grant_id: u64) -> Result<i128, Error> {
         admin.require_auth();
         Self::require_admin_if_configured(&env, &admin)?;
@@ -1980,6 +2085,9 @@ impl FlowRewards {
 //!
 //! # Paginated reward history (CT-10)
 //!
+//!
+//! # Paginated reward history (CT-10)
+//!
 //! Every call to `grant` appends the grant ID to a per-recipient index stored
 //! in persistent storage under `DataKey::RecipientIndex(recipient)`. The index
 //! is an append-only `Vec<u64>` so offset-based cursors are stable: a new grant
@@ -2001,6 +2109,23 @@ use soroban_sdk::{
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
+
+/// Supported reward roles.
+pub const ROLE_SUBMITTER: Symbol = symbol_short!("submitter");
+pub const ROLE_VERIFIER: Symbol = symbol_short!("verifier");
+
+/// Maximum number of grants accepted by one `grant_batch` call.
+pub const MAX_BATCH: u32 = 20;
+/// Maximum number of per-grant records retained at a time.
+pub const MAX_GRANT_HISTORY: u32 = 100;
+/// Maximum records that one archival call may process.
+pub const MAX_ARCHIVE_BATCH: u32 = 20;
+
+const HISTORY_TTL_THRESHOLD: u32 = 100;
+const HISTORY_TTL_EXTEND_TO: u32 = 500_000;
+const INSTANCE_TTL_THRESHOLD: u32 = 100;
+const INSTANCE_TTL_EXTEND_TO: u32 = 500_000;
+
 
 /// Supported reward roles.
 pub const ROLE_SUBMITTER: Symbol = symbol_short!("submitter");
@@ -2492,6 +2617,300 @@ impl FlowRewards {
             let key = DataKey::GrantRecord(grant_id);
             let mut record: GrantRecord = match env.storage().persistent().get(&key) { Some(r) => r, None => continue };
             if record.recipient != recipient || record.asset != asset { continue; }
+            let unclaimed = record.amount.checked_sub(record.claimed).and_then(|v| v.checked_sub(record.revoked)).unwrap_or(0);
+            if unclaimed <= 0 { continue; }
+            let take = remaining.min(unclaimed);
+            record.claimed = record.claimed.checked_add(take).ok_or(Error::ArithmeticOverflow)?;
+            remaining = remaining.checked_sub(take).ok_or(Error::ArithmeticOverflow)?;
+            env.storage().persistent().set(&key, &record);
+            extend_history_ttl(&env, &key);
+        }
+
+        let mut claimed = balances(&env, &DataKey::Claimed);
+        let balance_key = (recipient, asset);
+        let current = claimed.get(balance_key.clone()).unwrap_or(0);
+        let updated = current.checked_add(amount).ok_or(Error::ArithmeticOverflow)?;
+        claimed.set(balance_key, updated);
+        env.storage().instance().set(&DataKey::Claimed, &claimed);
+        Ok(())
+    }
+
+    pub fn claim_batch(
+        env: Env,
+        recipient: Address,
+        claims: Vec<(Address, i128)>,
+    ) -> Result<(), Error> {
+        if claims.is_empty() || claims.len() > MAX_BATCH {
+            return Err(Error::InvalidBatchSize);
+        }
+        recipient.require_auth();
+        extend_instance_ttl(&env);
+
+        let mut seen: Map<Address, bool> = Map::new(&env);
+        let mut total_by_asset: Map<Address, i128> = Map::new(&env);
+        for (asset, amount) in claims.iter() {
+            if amount <= 0 { return Err(Error::InvalidAmount); }
+            if seen.get(asset.clone()).unwrap_or(false) { return Err(Error::DuplicateGrant); }
+            seen.set(asset.clone(), true);
+            let current = total_by_asset.get(asset.clone()).unwrap_or(0);
+            let updated = current.checked_add(amount).ok_or(Error::ArithmeticOverflow)?;
+            if updated > Self::claimable(env.clone(), recipient.clone(), asset.clone()) {
+                return Err(Error::InsufficientClaimable);
+            }
+            total_by_asset.set(asset, updated);
+        }
+
+        for (asset, amount) in claims.iter() {
+            Self::claim(env.clone(), recipient.clone(), asset, amount)?;
+        }
+        Ok(())
+    }
+
+    pub fn claimable_by_asset(env: Env, recipient: Address) -> Vec<(Address, i128)> {
+        extend_instance_ttl(&env);
+        let granted = balances(&env, &DataKey::Granted);
+        let mut out = Vec::new(&env);
+        let keys = granted.keys();
+        let mut i: u32 = 0;
+        let total = keys.len();
+        while i < total {
+            let key = keys.get(i).unwrap();
+            if key.0 == recipient {
+                let amount = Self::claimable(env.clone(), recipient.clone(), key.1.clone());
+                if amount > 0 {
+                    out.push_back((key.1.clone(), amount));
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    pub fn revoke(env: Env, admin: Address, grant_id: u64) -> Result<i128, Error> {
+        admin.require_auth();
+        Self::require_admin_if_configured(&env, &admin)?;
+        extend_instance_ttl(&env);
+        let key = DataKey::GrantRecord(grant_id);
+        let mut record: GrantRecord = env.storage().persistent().get(&key).ok_or(Error::GrantNotFound)?;
+        let reclaimable = record.amount.checked_sub(record.claimed).and_then(|v| v.checked_sub(record.revoked)).ok_or(Error::ArithmeticOverflow)?;
+        if reclaimable == 0 {
+            if record.claimed == record.amount { return Err(Error::GrantAlreadyClaimed); }
+            return Err(Error::GrantAlreadyRevoked);
+        }
+
+        let mut granted = balances(&env, &DataKey::Granted);
+        let balance_key = (record.recipient.clone(), record.asset.clone());
+        let current = granted.get(balance_key.clone()).unwrap_or(0);
+        let updated = current.checked_sub(reclaimable).ok_or(Error::ArithmeticOverflow)?;
+        granted.set(balance_key, updated);
+
+        let mut funds = treasury(&env);
+        let available = funds.get(record.asset.clone()).unwrap_or(0);
+        let updated_funds = available.checked_add(reclaimable).ok_or(Error::ArithmeticOverflow)?;
+        funds.set(record.asset.clone(), updated_funds);
+        record.revoked = record.revoked.checked_add(reclaimable).ok_or(Error::ArithmeticOverflow)?;
+
+        env.storage().instance().set(&DataKey::Granted, &granted);
+        env.storage().instance().set(&DataKey::Treasury, &funds);
+        env.storage().persistent().set(&key, &record);
+        extend_history_ttl(&env, &key);
+        Ok(reclaimable)
+    }
+
+    pub fn total_granted(env: Env, recipient: Address, asset: Address) -> i128 {
+        extend_instance_ttl(&env);
+        balances(&env, &DataKey::Granted).get((recipient, asset)).unwrap_or(0)
+    }
+
+    pub fn total_claimed(env: Env, recipient: Address, asset: Address) -> i128 {
+        extend_instance_ttl(&env);
+        balances(&env, &DataKey::Claimed).get((recipient, asset)).unwrap_or(0)
+    }
+
+        admin.require_auth();
+        Self::require_admin_if_configured(&env, &admin)?;
+        Self::require_grants_not_paused(&env)?;
+        extend_instance_ttl(&env);
+        Self::apply_grant(&env, recipient, asset, amount, grant_id)
+    }
+
+    /// Record up to `MAX_BATCH` grants in one call. Each entry is
+    /// `(recipient, role, asset, amount, grant_id)` and goes through the same
+    /// checks as `grant`. Any failing entry aborts the whole call, so no
+    /// partial batch is ever recorded.
+    pub fn grant_batch(
+        env: Env,
+        admin: Address,
+        entries: Vec<(Address, Symbol, Address, i128, u64)>,
+    ) -> Result<(), Error> {
+        if entries.is_empty() || entries.len() > MAX_BATCH {
+            return Err(Error::InvalidBatchSize);
+        }
+        admin.require_auth();
+        Self::require_admin_if_configured(&env, &admin)?;
+        Self::require_grants_not_paused(&env)?;
+        extend_instance_ttl(&env);
+
+        for (recipient, role, asset, amount, grant_id) in entries.iter() {
+            if amount <= 0 {
+                return Err(Error::InvalidAmount);
+            }
+            if !Self::is_supported_role(&role) {
+                return Err(Error::UnsupportedRole);
+            }
+            Self::apply_grant(&env, recipient, asset, amount, grant_id)?;
+        }
+        Ok(())
+    }
+
+    /// Pause new reward grants. Existing balances and totals are unchanged.
+    pub fn pause_grants(env: Env, admin: Address) -> Result<(), Error> {
+        admin.require_auth();
+        Self::require_active_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::Paused, &true);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            (symbol_short!("grants"), symbol_short!("paused")),
+            (admin, true),
+        );
+        Ok(())
+    }
+
+    /// Resume reward grants. Pausing has no effect on lifetime totals.
+    pub fn resume_grants(env: Env, admin: Address) -> Result<(), Error> {
+        admin.require_auth();
+        Self::require_active_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::Paused, &false);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            (symbol_short!("grants"), symbol_short!("paused")),
+            (admin, false),
+        );
+        Ok(())
+    }
+
+    pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
+        Self::pause_grants(env, admin)
+    }
+
+    pub fn resume(env: Env, admin: Address) -> Result<(), Error> {
+        Self::resume_grants(env, admin)
+    }
+
+    pub fn unpause(env: Env, admin: Address) -> Result<(), Error> {
+        Self::resume_grants(env, admin)
+    }
+
+    pub fn grants_paused(env: Env) -> bool {
+        extend_instance_ttl(&env);
+        env.storage().instance().get(&DataKey::Paused).unwrap_or(false)
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        Self::grants_paused(env)
+    }
+
+    pub fn set_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        let old: Option<Address> = env.storage().instance().get(&DataKey::Admin);
+        if old.is_some() { return Err(Error::Unauthorized); }
+        new_admin.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            (symbol_short!("admin"), symbol_short!("changed")),
+            (old, new_admin),
+        );
+        Ok(())
+    }
+
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
+        admin.require_auth();
+        Self::require_active_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::PendingAdmin, &new_admin);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        new_admin.require_auth();
+        let pending: Option<Address> = env.storage().instance().get(&DataKey::PendingAdmin);
+        match pending {
+            Some(pending) if pending == new_admin => {
+                let old: Option<Address> = env.storage().instance().get(&DataKey::Admin);
+                env.storage().instance().set(&DataKey::Admin, &new_admin);
+                env.storage().instance().remove(&DataKey::PendingAdmin);
+                extend_instance_ttl(&env);
+                env.events().publish(
+                    (symbol_short!("admin"), symbol_short!("changed")),
+                    (old, new_admin),
+                );
+                Ok(())
+            }
+            _ => Err(Error::Unauthorized),
+        }
+    }
+
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        extend_instance_ttl(&env);
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    pub fn admin(env: Env) -> Option<Address> {
+        extend_instance_ttl(&env);
+        env.storage().instance().get(&DataKey::Admin)
+    }
+
+    pub fn archive_history(env: Env, limit: u32) -> Result<u32, Error> {
+        if limit == 0 || limit > MAX_ARCHIVE_BATCH { return Err(Error::InvalidArchiveLimit); }
+        extend_instance_ttl(&env);
+        let mut ids = grant_ids(&env);
+        let mut retained = Vec::new(&env);
+        let mut archived = 0u32;
+
+        for grant_id in ids.iter() {
+            let key = DataKey::GrantRecord(grant_id);
+            match env.storage().persistent().get::<_, GrantRecord>(&key) {
+                Some(record) if archived < limit && record.claimed.checked_add(record.revoked).unwrap_or(i128::MAX) == record.amount => {
+                    let mut totals: Map<(Address, Address), ArchivedTotals> = env
+                        .storage().instance().get(&DataKey::ArchivedTotals)
+                        .unwrap_or_else(|| Map::new(&env));
+                    let balance_key = (record.recipient.clone(), record.asset.clone());
+                    let mut value = totals.get(balance_key.clone()).unwrap_or_else(ArchivedTotals::zero);
+                    value.grant_count = value.grant_count.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+                    value.granted = value.granted.checked_add(record.amount).ok_or(Error::ArithmeticOverflow)?;
+                    value.claimed = value.claimed.checked_add(record.claimed).ok_or(Error::ArithmeticOverflow)?;
+                    value.revoked = value.revoked.checked_add(record.revoked).ok_or(Error::ArithmeticOverflow)?;
+                    totals.set(balance_key, value);
+                    env.storage().instance().set(&DataKey::ArchivedTotals, &totals);
+                    env.storage().persistent().remove(&key);
+                    env.storage().persistent().remove(&DataKey::GrantId(grant_id));
+                    archived += 1;
+                }
+                Some(_) => retained.push_back(grant_id),
+                None => {}
+            }
+        }
+        env.storage().persistent().set(&DataKey::GrantIds, &retained);
+        extend_history_ttl(&env, &DataKey::GrantIds);
+        Ok(archived)
+    }
+
+    pub fn claim(env: Env, recipient: Address, asset: Address, amount: i128) -> Result<(), Error> {
+        if amount <= 0 { return Err(Error::InvalidAmount); }
+        recipient.require_auth();
+        extend_instance_ttl(&env);
+        if amount > Self::claimable(env.clone(), recipient.clone(), asset.clone()) {
+            return Err(Error::InsufficientClaimable);
+        }
+
+        let mut remaining = amount;
+        let index_key = DataKey::RecipientIndex(recipient.clone());
+        let ids: Vec<u64> = env.storage().persistent().get(&index_key).unwrap_or_else(|| Vec::new(&env));
+        for grant_id in ids.iter() {
+            if remaining == 0 { break; }
+            let key = DataKey::GrantRecord(grant_id);
+            let mut record: GrantRecord = match env.storage().persistent().get(&key) { Some(r) => r, None => continue };
+            if record.recipient != recipient || record.asset != asset { continue; }
             if let Some(expires_at) = env.storage().persistent().get::<_, u64>(&DataKey::GrantExpiry(grant_id)) {
                 if env.ledger().timestamp() >= expires_at { continue; }
             }
@@ -2583,6 +3002,30 @@ impl FlowRewards {
             .unwrap_or_else(ArchivedTotals::zero)
     }
 
+    pub fn revoked_amount(env: Env, grant_id: u64) -> i128 {
+        let record: Option<GrantRecord> = env.storage().persistent().get(&DataKey::GrantRecord(grant_id));
+        record.map(|r| r.revoked).unwrap_or(0)
+    }
+
+    pub fn reward_history(env: Env, recipient: Address, offset: u32, limit: u32) -> Result<Vec<GrantRecord>, Error> {
+        if limit == 0 || limit > MAX_HISTORY_PAGE_SIZE { return Err(Error::InvalidPageSize); }
+        let key = DataKey::RecipientIndex(recipient);
+        let ids: Vec<u64> = env.storage().persistent().get(&key).unwrap_or_else(|| Vec::new(&env));
+        let total = ids.len();
+        let mut page = Vec::new(&env);
+        if offset >= total { return Ok(page); }
+        let end = (offset + limit).min(total);
+        for i in offset..end {
+            let grant_id = ids.get(i).unwrap();
+            if let Some(record) = env.storage().persistent().get::<_, GrantRecord>(&DataKey::GrantRecord(grant_id)) {
+                page.push_back(record);
+            }
+            .instance()
+            .get::<_, Map<(Address, Address), ArchivedTotals>>(&DataKey::ArchivedTotals)
+            .and_then(|totals| totals.get((recipient, asset)))
+            .unwrap_or_else(ArchivedTotals::zero)
+    }
+
     pub fn archived_totals_page(
         env: Env,
         offset: u32,
@@ -2613,6 +3056,84 @@ impl FlowRewards {
             i += 1;
         }
         Ok(page)
+    }
+
+    pub fn grant_count(env: Env, recipient: Address) -> u32 {
+        let key = DataKey::RecipientIndex(recipient);
+        let ids: Vec<u64> = env.storage().persistent().get(&key).unwrap_or_else(|| Vec::new(&env));
+        ids.len()
+    }
+
+    fn require_active_admin(env: &Env, caller: &Address) -> Result<(), Error> {
+        let current: Option<Address> = env.storage().instance().get(&DataKey::Admin);
+        match current { Some(admin) if admin == *caller => Ok(()), _ => Err(Error::Unauthorized) }
+    }
+
+    fn require_admin_if_configured(env: &Env, caller: &Address) -> Result<(), Error> {
+        let current: Option<Address> = env.storage().instance().get(&DataKey::Admin);
+        match current { Some(admin) if admin != *caller => Err(Error::Unauthorized), _ => Ok(()) }
+    }
+
+    fn require_grants_not_paused(env: &Env) -> Result<(), Error> {
+        let paused: bool = env.storage().instance().get(&DataKey::Paused).unwrap_or(false);
+        if paused { Err(Error::GrantsPaused) } else { Ok(()) }
+    }
+
+    fn is_supported_role(role: &Symbol) -> bool {
+        *role == ROLE_SUBMITTER || *role == ROLE_VERIFIER
+    }
+
+    fn apply_grant(env: &Env, recipient: Address, asset: Address, amount: i128, grant_id: u64) -> Result<(), Error> {
+        if Self::is_grant_processed(env.clone(), grant_id) { return Err(Error::DuplicateGrant); }
+
+        let last: Option<u64> = env.storage().instance().get(&DataKey::LastGrantId);
+        let (first_id, last_id) = match last {
+            Some(last) => {
+                let next = last.checked_add(1).ok_or(Error::GrantIdNotSequential)?;
+                if grant_id != next { return Err(Error::GrantIdNotSequential); }
+                let first = env.storage().instance().get(&DataKey::FirstGrantId).unwrap_or(grant_id);
+                (first, grant_id)
+            }
+            None => (grant_id, grant_id),
+        };
+
+        let mut ids = grant_ids(env);
+        if ids.len() >= MAX_GRANT_HISTORY {
+            Self::archive_settled_one(env, &mut ids)?;
+            if ids.len() >= MAX_GRANT_HISTORY { return Err(Error::HistoryFull); }
+        }
+
+        let mut funds = treasury(env);
+        let available = funds.get(asset.clone()).unwrap_or(0);
+        if amount > available { return Err(Error::InsufficientTreasury); }
+
+        let mut granted = balances(env, &DataKey::Granted);
+        let balance_key = (recipient.clone(), asset.clone());
+        let current = granted.get(balance_key.clone()).unwrap_or(0);
+        let updated = current.checked_add(amount).ok_or(Error::ArithmeticOverflow)?;
+        granted.set(balance_key, updated);
+
+        let updated_funds = available.checked_sub(amount).ok_or(Error::ArithmeticOverflow)?;
+        funds.set(asset.clone(), updated_funds);
+
+        env.storage().instance().set(&DataKey::Granted, &granted);
+        env.storage().instance().set(&DataKey::Treasury, &funds);
+        env.storage().instance().set(&DataKey::FirstGrantId, &first_id);
+        env.storage().instance().set(&DataKey::LastGrantId, &last_id);
+
+        let record_key = DataKey::GrantRecord(grant_id);
+        env.storage().persistent().set(&record_key, &GrantRecord {
+            recipient: recipient.clone(), asset, amount, claimed: 0, revoked: 0,
+        });
+        env.storage().persistent().set(&DataKey::GrantId(grant_id), &true);
+        extend_history_ttl(env, &record_key);
+        extend_history_ttl(env, &DataKey::GrantId(grant_id));
+        push_recipient_index(env, &recipient, grant_id);
+
+        ids.push_back(grant_id);
+        env.storage().persistent().set(&DataKey::GrantIds, &ids);
+        extend_history_ttl(env, &DataKey::GrantIds);
+        Ok(())
     }
 
     pub fn set_grant_expiry(

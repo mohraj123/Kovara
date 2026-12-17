@@ -95,6 +95,8 @@ pub enum Error {
     UnknownProof = 14,
     /// The evidence is missing a proof reference or a URI.
     InvalidEvidence = 15,
+    /// The evidence hash is shorter than the configured minimum.
+    EvidenceHashTooShort = 16,
     /// The requested verifier role or stake tier is invalid (CT-11).
     InvalidRole = 16,
     /// The exit cooldown is out of range (CT-13).
@@ -131,6 +133,8 @@ pub enum DataKey {
     Governance,
     /// Appeal window in ledger sequence numbers.
     AppealWindow,
+    /// Minimum evidence hash length in bytes.
+    MinEvidenceHashLen,
     /// `role` -> minimum stake tier (CT-11).
     RoleMinStakes,
     /// `sentinel` -> verifier role (CT-11).
@@ -378,6 +382,87 @@ pub struct ActiveRoundStakeUpdatedEvent {
     #[topic]
     pub sentinel: Address,
     pub amount: i128,
+    /// The sentinel's stake after the slash.
+    pub remaining: i128,
+    /// Ledger the slash was applied on.
+    pub slashed_at: u64,
+    /// Last ledger at which an appeal is accepted.
+    pub appeal_deadline: u64,
+}
+
+/// Emitted when a sentinel or governance files an appeal.
+#[contractevent]
+#[derive(Clone)]
+pub struct SlashAppealedEvent {
+    #[topic]
+    pub sentinel: Address,
+    #[topic]
+    pub proof_ref: String,
+    /// The appealing address.
+    pub appellant: Address,
+    /// Free-text grounds supplied with the appeal.
+    pub note: String,
+    pub appealed_at: u64,
+    /// The deadline the appeal was filed against, recorded so a later
+    /// `set_appeal_window` cannot be used to argue the window was different.
+    pub appeal_deadline: u64,
+}
+
+/// Emitted when a slash is upheld or reversed. Terminal.
+#[contractevent]
+#[derive(Clone)]
+pub struct SlashResolvedEvent {
+    #[topic]
+    pub sentinel: Address,
+    #[topic]
+    pub proof_ref: String,
+    pub outcome: SlashOutcome,
+    /// The address that resolved it.
+    pub resolver: Address,
+    /// Amount returned to the stake. `0` for an upheld slash.
+    pub restored: i128,
+    /// The sentinel's stake after resolution.
+    pub remaining: i128,
+    pub resolved_at: u64,
+}
+
+/// Emitted when the admin changes the appeal window.
+#[contractevent]
+#[derive(Clone)]
+pub struct AppealWindowUpdatedEvent {
+    #[topic]
+    pub actor: Address,
+    pub appeal_window: u64,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct MinEvidenceHashLenUpdatedEvent {
+    #[topic]
+    pub actor: Address,
+    pub min_len: u32,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct SlashEvidenceAddedEvent {
+    #[topic]
+    pub sentinel: Address,
+    #[topic]
+    pub proof_ref: String,
+    pub actor: Address,
+    pub evidence_uri: String,
+    pub evidence_hash: Bytes,
+    pub added_at: u64,
+}
+
+/// Emitted when the admin rotates the governance address.
+#[contractevent]
+#[derive(Clone)]
+pub struct GovernanceUpdatedEvent {
+    #[topic]
+    pub actor: Address,
+    pub governance: Address,
 }
 
 #[contract]
@@ -526,6 +611,56 @@ impl SentinelPool {
         }
         .publish(&env);
 
+        Ok(())
+    }
+
+    /// # Set the appeal window
+    ///
+    /// Admin-only, and **not retroactive**: records already written keep the
+    /// window that was in force when their slash was applied, so shortening the
+    /// window cannot be used to close an appeal a sentinel is already entitled
+    /// to file.
+    ///
+    /// # Errors
+    /// * [`Error::InvalidAppealWindow`] — zero, or above
+    ///   [`MAX_APPEAL_WINDOW_LEDGERS`].
+    /// * [`Error::Unauthorized`] — `admin` is not the configured admin.
+    pub fn set_appeal_window(env: Env, admin: Address, window: u64) -> Result<(), Error> {
+        if window == 0 || window > MAX_APPEAL_WINDOW_LEDGERS {
+            return Err(Error::InvalidAppealWindow);
+        }
+
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+
+        env.storage().instance().set(&DataKey::AppealWindow, &window);
+
+        AppealWindowUpdatedEvent {
+            actor: admin,
+            appeal_window: window,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    pub fn set_min_evidence_hash_len(env: Env, admin: Address, min_len: u32) -> Result<(), Error> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::MinEvidenceHashLen, &min_len);
+        MinEvidenceHashLenUpdatedEvent { actor: admin, min_len }.publish(&env);
+        Ok(())
+    }
+
+    pub fn min_evidence_hash_len(env: Env) -> u32 {
+        env.storage().instance().get(&DataKey::MinEvidenceHashLen).unwrap_or(0)
+    }
+
+    fn require_evidence_hash_len(env: &Env, evidence: &SlashEvidence) -> Result<(), Error> {
+        let min_len: u32 = env.storage().instance().get(&DataKey::MinEvidenceHashLen).unwrap_or(0);
+        if min_len > 0 && (evidence.content_hash.len() as u32) < min_len {
+            return Err(Error::EvidenceHashTooShort);
+        }
         Ok(())
     }
 
@@ -783,6 +918,7 @@ impl SentinelPool {
         if evidence.proof_ref.is_empty() || evidence.uri.is_empty() {
             return Err(Error::InvalidEvidence);
         }
+        Self::require_evidence_hash_len(&env, &evidence)?;
         if amount <= 0 {
             return Err(Error::InvalidStake);
         }
@@ -861,6 +997,46 @@ impl SentinelPool {
         }
         .publish(&env);
 
+        Ok(())
+    }
+
+    pub fn add_slash_evidence(
+        env: Env,
+        caller: Address,
+        proof_ref: String,
+        evidence: SlashEvidence,
+    ) -> Result<(), Error> {
+        if evidence.proof_ref.is_empty() || evidence.uri.is_empty() {
+            return Err(Error::InvalidEvidence);
+        }
+        Self::require_evidence_hash_len(&env, &evidence)?;
+        caller.require_auth();
+        let mut records: Map<String, SlashRecord> = env
+            .storage()
+            .instance()
+            .get(&DataKey::SlashProofs)
+            .unwrap_or_else(|| Map::new(&env));
+        let record: SlashRecord = records.get(proof_ref.clone()).ok_or(Error::UnknownProof)?;
+        if caller != record.sentinel {
+            Self::require_governance(&env, &caller)?;
+        }
+        if record.outcome != SlashOutcome::Pending {
+            return Err(Error::AlreadyResolved);
+        }
+        let now = u64::from(env.ledger().sequence());
+        if record.appeal_window == 0 || now > record.appeal_deadline {
+            return Err(Error::AppealWindowClosed);
+        }
+        // Original evidence remains immutable on record; this event records added evidence.
+        SlashEvidenceAddedEvent {
+            sentinel: record.sentinel,
+            proof_ref,
+            actor: caller,
+            evidence_uri: evidence.uri,
+            evidence_hash: evidence.content_hash,
+            added_at: now,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -961,6 +1137,240 @@ impl SentinelPool {
 
         let mut record: SlashRecord = records.get(proof_ref.clone()).ok_or(Error::UnknownProof)?;
 
+        // The check precedes every write, so a refused resolution leaves both
+        // the record and the stake untouched.
+        if record.outcome != SlashOutcome::Pending {
+            return Err(Error::AlreadyResolved);
+        }
+
+        let mut stakes: Map<Address, i128> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Stakes)
+            .unwrap_or_else(|| Map::new(&env));
+
+        let sentinel = record.sentinel.clone();
+        let current = stakes.get(sentinel.clone()).unwrap_or(0);
+
+        // A reversal adds the slashed amount back with `checked_add`, so an
+        // overflow is a refusal rather than a wrapped balance. An upholding
+        // resolution leaves the balance exactly where the slash put it.
+        let restored = if uphold { 0 } else { record.amount };
+        let remaining = if uphold {
+            current
+        } else {
+            current
+                .checked_add(record.amount)
+                .ok_or(Error::InsufficientBalance)?
+        };
+
+        stakes.set(sentinel.clone(), remaining);
+        env.storage().instance().set(&DataKey::Stakes, &stakes);
+
+        record.outcome = if uphold {
+            SlashOutcome::Upheld
+        } else {
+            SlashOutcome::Reversed
+        };
+        record.resolved_at = u64::from(env.ledger().sequence());
+        records.set(proof_ref.clone(), record);
+        env.storage().instance().set(&DataKey::SlashProofs, &records);
+
+        SlashResolvedEvent {
+            sentinel,
+            proof_ref,
+            outcome: if uphold {
+                SlashOutcome::Upheld
+            } else {
+                SlashOutcome::Reversed
+            },
+            resolver: caller,
+            restored,
+            remaining,
+            resolved_at: u64::from(env.ledger().sequence()),
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// The record stored under `proof_ref`, if any.
+    ///
+    /// The audit view: proof reference, evidence, ledger, appeal state and
+    /// outcome, without replaying the event stream.
+    pub fn slash_record(env: Env, proof_ref: String) -> Option<SlashRecord> {
+        let records: Map<String, SlashRecord> = env
+            .storage()
+            .instance()
+            .get(&DataKey::SlashProofs)
+            .unwrap_or_else(|| Map::new(&env));
+
+        records.get(proof_ref)
+    }
+}
+
+    /// # Appeal an applied slash
+    ///
+    /// The appellant may be the slashed sentinel or the governance address;
+    /// either is a party to the dispute. Appeals are accepted while
+    /// `ledger.sequence() <= appeal_deadline` and refused with
+    /// [`Error::AppealWindowClosed`] from the ledger after it.
+    ///
+    /// The window is copied onto the record when the slash is applied, so
+    /// `set_appeal_window` afterwards cannot retroactively close an open window.
+    ///
+    /// # Errors
+    /// * [`Error::UnknownProof`] — no record under `proof_ref`.
+    /// * [`Error::AppealWindowClosed`] — the deadline has passed, or the window
+    ///   in force was zero.
+    /// * [`Error::AlreadyResolved`] — the slash has been resolved.
+    /// * [`Error::NotGovernance`] — the appellant is neither the sentinel nor
+    ///   governance.
+    pub fn appeal_slash(
+        env: Env,
+        appellant: Address,
+        proof_ref: String,
+        note: String,
+    ) -> Result<(), Error> {
+        let mut records: Map<String, SlashRecord> = env
+            .storage()
+            .instance()
+            .get(&DataKey::SlashProofs)
+            .unwrap_or_else(|| Map::new(&env));
+
+    #[test]
+    fn stake_and_balance_persist_across_queries() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.stake(&sentinel, &150);
+        let mut record: SlashRecord = records.get(proof_ref.clone()).ok_or(Error::UnknownProof)?;
+
+        appellant.require_auth();
+
+        // The sentinel is a party to the dispute; governance is the other one.
+        if appellant != record.sentinel {
+            Self::require_governance(&env, &appellant)?;
+        }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #3)")]
+    fn stake_below_required_minimum_is_rejected() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.stake(&sentinel, &99);
+    }
+
+    #[test]
+    fn governance_threshold_updates_are_authorized_and_persisted() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.set_threshold(&admin, &4);
+        if record.outcome != SlashOutcome::Pending {
+            return Err(Error::AlreadyResolved);
+        }
+
+        let now = u64::from(env.ledger().sequence());
+        if record.appeal_window == 0 || now > record.appeal_deadline {
+            return Err(Error::AppealWindowClosed);
+        }
+
+        record.appealed = true;
+        records.set(proof_ref.clone(), record.clone());
+        env.storage().instance().set(&DataKey::SlashProofs, &records);
+
+        SlashAppealedEvent {
+            sentinel: record.sentinel,
+            proof_ref,
+            appellant,
+            note,
+            appealed_at: now,
+            appeal_deadline: record.appeal_deadline,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// # Resolve a slash, upholding or reversing it
+    ///
+    /// Terminal, and **exactly once**: a second call on the same `proof_ref` is
+    /// [`Error::AlreadyResolved`], whichever outcome it asks for. Without that
+    /// constraint a reversed slash could be reversed again, restoring the same
+    /// stake twice.
+    ///
+    /// A reversal restores `amount` with `checked_add`. An upheld slash leaves
+    /// the stake where it is.
+    ///
+    /// # Errors
+    /// * [`Error::GovernanceNotConfigured`] — no governance address is set.
+    /// * [`Error::NotGovernance`] — `caller` is not the governance address.
+    /// * [`Error::UnknownProof`] — no record under `proof_ref`.
+    /// * [`Error::AlreadyResolved`] — the slash is already resolved.
+    /// * [`Error::InsufficientBalance`] — the restoration would overflow.
+    pub fn resolve_slash(
+        env: Env,
+        caller: Address,
+        proof_ref: String,
+        uphold: bool,
+    ) -> Result<(), Error> {
+        caller.require_auth();
+        Self::require_governance(&env, &caller)?;
+
+        let mut records: Map<String, SlashRecord> = env
+            .storage()
+            .instance()
+            .get(&DataKey::SlashProofs)
+            .unwrap_or_else(|| Map::new(&env));
+
+        let mut record: SlashRecord = records.get(proof_ref.clone()).ok_or(Error::UnknownProof)?;
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #2)")]
+    fn unauthorized_threshold_update_fails_without_state_change() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let attacker = Address::generate(&env);
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.set_threshold(&attacker, &5);
+    }
+
+    #[test]
+    fn withdrawals_respect_lock_period_and_minimums() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.stake(&sentinel, &250);
         // The check precedes every write, so a refused resolution leaves both
         // the record and the stake untouched.
         if record.outcome != SlashOutcome::Pending {
@@ -2224,12 +2634,538 @@ mod tests {
         let governance = Address::generate(&env);
         let sentinel = Address::generate(&env);
         let reason = Symbol::new(&env, "fraudulent_submission");
+        let case_42 = evidence(&env, "case-42");
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.stake(&sentinel, &250);
+        client.slash(&governance, &sentinel, &50, &case_42, &reason);
+
+        assert_eq!(client.balance(&sentinel), 200);
+        assert!(client
+            .try_slash(&governance, &sentinel, &10, &case_42, &reason)
+            .is_err());
+    }
+
+    fn evidence(env: &Env, proof_ref: &str) -> SlashEvidence {
+        SlashEvidence {
+            proof_ref: String::from_str(env, proof_ref),
+            uri: String::from_str(env, "ipfs://kovara/cases"),
+            content_hash: Bytes::from_slice(env, &[0xab; 32]),
+        }
+    }
+
+    // ── CT-46: slashing is restricted to governance ─────────────────────────
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #9)")]
+    fn a_non_governance_caller_cannot_apply_a_slash() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+        let reason = Symbol::new(&env, "fraudulent_submission");
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.stake(&sentinel, &250);
+
+        // Not even the admin may slash without being governance.
+        client.slash(&admin, &sentinel, &50, &evidence(&env, "case-1"), &reason);
+    }
+
+    #[test]
+    fn a_refused_slash_changes_neither_stake_nor_replay_state() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+        let reason = Symbol::new(&env, "fraudulent_submission");
+        let case_1 = evidence(&env, "case-1");
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.stake(&sentinel, &250);
+
+        assert!(client
+            .try_slash(&attacker, &sentinel, &50, &case_1.clone(), &reason)
+            .is_err());
+        assert_eq!(client.balance(&sentinel), 250);
+        // The proof reference was never consumed, so governance can still use
+        // it exactly once.
+        assert_eq!(client.slash_record(&case_1.proof_ref), None);
+
+        client.slash(&governance, &sentinel, &50, &case_1.clone(), &reason);
+        assert_eq!(client.balance(&sentinel), 200);
+        assert!(client.slash_record(&case_1.proof_ref).is_some());
+    }
+
+    #[test]
+    fn an_unconfigured_pool_refuses_every_slash_operation() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+        let reason = Symbol::new(&env, "fraudulent_submission");
+        let case_1 = evidence(&env, "case-1");
+
+        env.mock_all_auths();
+        // No `initialize`: there is no configured governance to match against.
+        client.stake(&sentinel, &250);
+        assert_eq!(client.governance(), None);
+
+        // The caller is the only address that could ever be stored, and it is
+        // still refused: the lookup has no fallback to the caller.
+        assert!(client
+            .try_slash(&admin, &sentinel, &50, &case_1.clone(), &reason)
+            .is_err());
+        assert!(client
+            .try_resolve_slash(&admin, &case_1.proof_ref, &true)
+            .is_err());
+        assert!(client
+            .try_appeal_slash(&sentinel, &case_1.proof_ref, &String::from_str(&env, "n"))
+            .is_err());
+
+        assert_eq!(client.balance(&sentinel), 250);
+        assert_eq!(client.slash_record(&case_1.proof_ref), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #10)")]
+    fn a_missing_governance_address_has_its_own_error() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+        let reason = Symbol::new(&env, "fraudulent_submission");
+
+        env.mock_all_auths();
+        client.stake(&sentinel, &250);
+        client.slash(&admin, &sentinel, &50, &evidence(&env, "case-1"), &reason);
+    }
+
+    #[test]
+    fn governance_can_be_rotated_by_the_admin() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let successor = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+        let reason = Symbol::new(&env, "fraudulent_submission");
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.stake(&sentinel, &250);
+
+        // Only the admin may rotate.
+        assert!(client.try_set_governance(&governance, &successor).is_err());
+        client.set_governance(&admin, &successor.clone());
+        assert_eq!(client.governance(), Some(successor.clone()));
+
+        // The old governance address loses the power immediately.
+        assert!(client
+            .try_slash(
+                &governance,
+                &sentinel,
+                &50,
+                &evidence(&env, "case-1"),
+                &reason
+            )
+            .is_err());
+        assert_eq!(client.balance(&sentinel), 250);
+
+        client.slash(&successor, &sentinel, &50, &evidence(&env, "case-2"), &reason);
+        assert_eq!(client.balance(&sentinel), 200);
+    }
+
+    // ── CT-43: evidence references ──────────────────────────────────────────
+
+    #[test]
+    fn a_slash_records_and_republishes_its_evidence() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+        let reason = Symbol::new(&env, "fraudulent_submission");
+        let case_1 = evidence(&env, "case-1");
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.set_appeal_window(&admin, &100);
+        client.stake(&sentinel, &250);
+
+        env.ledger().with_mut(|l| l.sequence_number = 500);
+        client.slash(&governance, &sentinel, &50, &case_1.clone(), &reason);
+
+        // The whole record, including the evidence, is readable afterwards.
+        let record = client.slash_record(&case_1.proof_ref).unwrap();
+        assert_eq!(record.sentinel, sentinel);
+        assert_eq!(record.reason, reason);
+        assert_eq!(record.amount, 50);
+        assert_eq!(record.slashed_at, 500);
+        assert_eq!(record.appeal_deadline, 600);
+        assert_eq!(record.evidence, case_1);
+        assert!(!record.appealed);
+        assert_eq!(record.outcome, SlashOutcome::Pending);
+        assert_eq!(record.resolved_at, 0);
+    }
+
+    #[test]
+    fn a_slash_without_evidence_is_refused() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+        let reason = Symbol::new(&env, "fraudulent_submission");
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.stake(&sentinel, &250);
+
+        let no_ref = SlashEvidence {
+            proof_ref: String::from_str(&env, ""),
+            uri: String::from_str(&env, "ipfs://kovara/cases"),
+            content_hash: Bytes::from_slice(&env, &[0xab; 32]),
+        };
+        let no_uri = SlashEvidence {
+            proof_ref: String::from_str(&env, "case-1"),
+            uri: String::from_str(&env, ""),
+            content_hash: Bytes::from_slice(&env, &[0xab; 32]),
+        };
+
+        assert!(client
+            .try_slash(&governance, &sentinel, &50, &no_ref, &reason)
+            .is_err());
+        assert!(client
+            .try_slash(&governance, &sentinel, &50, &no_uri, &reason)
+            .is_err());
+        assert_eq!(client.balance(&sentinel), 250);
+        assert_eq!(
+            client.slash_record(&String::from_str(&env, "case-1")),
+            None
+        );
+    }
+
+    // ── CT-44: bounded appeal window ────────────────────────────────────────
+
+    #[test]
+    fn an_appeal_is_accepted_up_to_the_deadline_and_refused_after_it() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+        let reason = Symbol::new(&env, "fraudulent_submission");
+        let case_1 = evidence(&env, "case-1");
+        let case_2 = evidence(&env, "case-2");
+        let case_3 = evidence(&env, "case-3");
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.set_appeal_window(&admin, &100);
+        client.stake(&sentinel, &500);
+
+        env.ledger().with_mut(|l| l.sequence_number = 1_000);
+        client.slash(&governance, &sentinel, &50, &case_1.clone(), &reason);
+        client.slash(&governance, &sentinel, &50, &case_2.clone(), &reason);
+        client.slash(&governance, &sentinel, &50, &case_3.clone(), &reason);
+        // All three deadlines are 1_100.
+
+        // One ledger inside the window.
+        env.ledger().with_mut(|l| l.sequence_number = 1_099);
+        client.appeal_slash(
+            &sentinel,
+            &case_1.proof_ref,
+            &String::from_str(&env, "mislabelled"),
+        );
+        assert!(client
+            .slash_record(&case_1.proof_ref)
+            .unwrap()
+            .appealed);
+
+        // Exactly on the deadline: still open.
+        env.ledger().with_mut(|l| l.sequence_number = 1_100);
+        client.appeal_slash(
+            &sentinel,
+            &case_2.proof_ref,
+            &String::from_str(&env, "on_time"),
+        );
+        assert!(client
+            .slash_record(&case_2.proof_ref)
+            .unwrap()
+            .appealed);
+
+        // One ledger later: closed.
+        env.ledger().with_mut(|l| l.sequence_number = 1_101);
+        assert!(client
+            .try_appeal_slash(
+                &sentinel,
+                &case_3.proof_ref,
+                &String::from_str(&env, "too_late")
+            )
+            .is_err());
+        assert!(!client
+            .slash_record(&case_3.proof_ref)
+            .unwrap()
+            .appealed);
+    }
+
+    #[test]
+    fn an_appeal_exactly_on_the_deadline_is_accepted() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+        let reason = Symbol::new(&env, "fraudulent_submission");
+        let case_1 = evidence(&env, "case-1");
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.set_appeal_window(&admin, &100);
+        client.stake(&sentinel, &250);
+
+        env.ledger().with_mut(|l| l.sequence_number = 200);
+        client.slash(&governance, &sentinel, &50, &case_1.clone(), &reason);
+        assert_eq!(
+            client.slash_record(&case_1.proof_ref)
+                .unwrap()
+                .appeal_deadline,
+            300
+        );
+
+        env.ledger().with_mut(|l| l.sequence_number = 300);
+        client.appeal_slash(
+            &sentinel,
+            &case_1.proof_ref,
+            &String::from_str(&env, "right_on_time"),
+        );
+
+        let record = client.slash_record(&case_1.proof_ref).unwrap();
+        assert!(record.appealed);
+        assert_eq!(record.outcome, SlashOutcome::Pending);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #12)")]
+    fn an_appeal_after_the_deadline_is_refused() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+        let reason = Symbol::new(&env, "fraudulent_submission");
+        let case_1 = evidence(&env, "case-1");
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.set_appeal_window(&admin, &100);
+        client.stake(&sentinel, &250);
+
+        env.ledger().with_mut(|l| l.sequence_number = 200);
+        client.slash(&governance, &sentinel, &50, &case_1.clone(), &reason);
+
+        env.ledger().with_mut(|l| l.sequence_number = 301);
+        client.appeal_slash(&sentinel, &case_1.proof_ref, &String::from_str(&env, "late"));
+    }
+
+    #[test]
+    fn shortening_the_window_does_not_close_an_already_open_appeal() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+        let reason = Symbol::new(&env, "fraudulent_submission");
+        let case_1 = evidence(&env, "case-1");
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.set_appeal_window(&admin, &1_000);
+        client.stake(&sentinel, &250);
+
+        env.ledger().with_mut(|l| l.sequence_number = 100);
+        client.slash(&governance, &sentinel, &50, &case_1.clone(), &reason);
+        assert_eq!(
+            client.slash_record(&case_1.proof_ref)
+                .unwrap()
+                .appeal_deadline,
+            1_100
+        );
+
+        // The admin shortens the window *after* the slash.
+        client.set_appeal_window(&admin, &1);
+
+        // The deadline recorded on the slash is unchanged, so the appeal the
+        // sentinel was already entitled to still lands.
+        env.ledger().with_mut(|l| l.sequence_number = 1_050);
+        client.appeal_slash(&sentinel, &case_1.proof_ref, &String::from_str(&env, "still_open"));
+
+        // A slash applied under the new, shorter window closes quickly.
+        let case_2 = evidence(&env, "case-2");
+        env.ledger().with_mut(|l| l.sequence_number = 1_100);
+        client.slash(&governance, &sentinel, &50, &case_2.clone(), &reason);
+        assert_eq!(
+            client.slash_record(&case_2.proof_ref)
+                .unwrap()
+                .appeal_deadline,
+            1_101
+        );
+        env.ledger().with_mut(|l| l.sequence_number = 1_102);
+        assert!(client
+            .try_appeal_slash(&sentinel, &case_2.proof_ref, &String::from_str(&env, "late"))
+            .is_err());
+    }
+
+    #[test]
+    fn the_appeal_window_is_bounded_and_admin_only() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let attacker = Address::generate(&env);
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+
+        assert_eq!(client.appeal_window(), DEFAULT_APPEAL_WINDOW_LEDGERS);
+
+        assert!(client.try_set_appeal_window(&attacker, &10).is_err());
+        assert!(client.try_set_appeal_window(&admin, &0).is_err());
+        assert!(client
+            .try_set_appeal_window(&admin, &(MAX_APPEAL_WINDOW_LEDGERS + 1))
+            .is_err());
+        assert_eq!(client.appeal_window(), DEFAULT_APPEAL_WINDOW_LEDGERS);
+
+        client.set_appeal_window(&admin, &MAX_APPEAL_WINDOW_LEDGERS);
+        assert_eq!(client.appeal_window(), MAX_APPEAL_WINDOW_LEDGERS);
+    }
+
+    #[test]
+    fn an_unknown_proof_cannot_be_appealed_or_resolved() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+        let missing = String::from_str(&env, "case-404");
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+
+        assert!(client
+            .try_appeal_slash(&sentinel, &missing, &String::from_str(&env, "n"))
+            .is_err());
+        assert!(client.try_resolve_slash(&governance, &missing, &true).is_err());
+        assert_eq!(client.slash_record(&missing), None);
+    }
+
+    // ── CT-45: reversible resolution, exactly once ──────────────────────────
+
+    #[test]
+    fn an_upheld_slash_is_terminal_and_leaves_the_stake_removed() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+        let reason = Symbol::new(&env, "fraudulent_submission");
         let case_1 = evidence(&env, "case-1");
 
         env.mock_all_auths();
         client.initialize(&admin, &governance, &100, &10, &2);
         client.stake(&sentinel, &250);
         client.slash(&governance, &sentinel, &50, &case_1.clone(), &reason);
+
+        env.ledger().with_mut(|l| l.sequence_number = 20);
+        client.resolve_slash(&governance, &case_1.proof_ref, &true);
+
+        let record = client.slash_record(&case_1.proof_ref).unwrap();
+        assert_eq!(record.outcome, SlashOutcome::Upheld);
+        assert_eq!(record.resolved_at, 20);
+        assert_eq!(client.balance(&sentinel), 200);
+
+        // Upholding again is refused; so is reversing afterwards.
+        assert!(client
+            .try_resolve_slash(&governance, &case_1.proof_ref, &true)
+            .is_err());
+        assert!(client
+            .try_resolve_slash(&governance, &case_1.proof_ref, &false)
+            .is_err());
+        assert_eq!(client.balance(&sentinel), 200);
+    }
+
+    #[test]
+    fn a_reversed_slash_restores_the_stake_exactly_once() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+        let reason = Symbol::new(&env, "fraudulent_submission");
+        let case_1 = evidence(&env, "case-1");
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.stake(&sentinel, &250);
+        client.slash(&governance, &sentinel, &50, &case_1.clone(), &reason);
+        assert_eq!(client.balance(&sentinel), 200);
+
+        client.resolve_slash(&governance, &case_1.proof_ref, &false);
+
+        let record = client.slash_record(&case_1.proof_ref).unwrap();
+        assert_eq!(record.outcome, SlashOutcome::Reversed);
+        assert_eq!(client.balance(&sentinel), 250);
+
+        // The restore cannot be replayed.
+        assert!(client
+            .try_resolve_slash(&governance, &case_1.proof_ref, &false)
+            .is_err());
+        assert!(client
+            .try_resolve_slash(&governance, &case_1.proof_ref, &true)
+            .is_err());
+        assert_eq!(client.balance(&sentinel), 250);
+    }
+
+    #[test]
+    fn an_appeal_does_not_by_itself_restore_the_stake() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let sentinel = Address::generate(&env);
+        let reason = Symbol::new(&env, "fraudulent_submission");
+        let case_1 = evidence(&env, "case-1");
+
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &10, &2);
+        client.stake(&sentinel, &250);
+        client.slash(&governance, &sentinel, &50, &case_1.clone(), &reason);
+
+        client.appeal_slash(&sentinel, &case_1.proof_ref, &String::from_str(&env, "dispute"));
+
 
         client.appeal_slash(&sentinel, &case_1.proof_ref, &String::from_str(&env, "dispute"));
 
