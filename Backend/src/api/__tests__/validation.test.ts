@@ -486,6 +486,16 @@ describe("paginated routes reject the same invalid bounds", () => {
     ["offset=-1", "INVALID_QUERY"],
   ];
 
+  // The pools router is only mounted behind this flag.
+  const previousFlag = process.env.EXPERIMENTAL_FEATURES;
+  beforeAll(() => {
+    process.env.EXPERIMENTAL_FEATURES = "true";
+  });
+  afterAll(() => {
+    if (previousFlag === undefined) delete process.env.EXPERIMENTAL_FEATURES;
+    else process.env.EXPERIMENTAL_FEATURES = previousFlag;
+  });
+
   describe.each(routes)("%s", (route) => {
     it.each(cases)("rejects %s", async (query, code) => {
       const res = await supertest(createApp({}, {})).get(`${route}?${query}`);
