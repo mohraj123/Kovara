@@ -2,7 +2,10 @@
 /* Restore a database backup and validate the result (#681).
  *
  * Usage:
- *   DATABASE_URL=postgresql://… node scripts/restore.js <dump> <manifest.json> [--yes]
+ *   DATABASE_URL=postgresql://… node scripts/restore.js <dump> <manifest.json> [--yes] [--dry-run]
+ *
+ * With `--dry-run` the dump and manifest are validated and the planned restore
+ * is printed, but no database writes are made.
  *
  * The process is deliberately gated:
  *
@@ -30,9 +33,10 @@ const {
 const { verifyManifest, validateRestore, parseManifest } = require("../dist/backup/backup");
 
 function parseArgs(argv) {
-  const args = { yes: false, positional: [] };
+  const args = { yes: false, dryRun: false, positional: [] };
   for (const arg of argv) {
     if (arg === "--yes" || arg === "-y") args.yes = true;
+    else if (arg === "--dry-run") args.dryRun = true;
     else args.positional.push(arg);
   }
   return args;
@@ -49,7 +53,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const [dumpPath, manifestPath] = args.positional;
   if (!dumpPath || !manifestPath) {
-    console.error("usage: node scripts/restore.js <dump> <manifest.json> [--yes]");
+    console.error("usage: node scripts/restore.js <dump> <manifest.json> [--yes] [--dry-run]");
     process.exit(1);
   }
 
@@ -74,8 +78,26 @@ async function main() {
   }
   console.log(`Verified ${dumpPath} against ${manifestPath}`);
 
-  // Step 2: confirm the target.
   const target = databaseName(databaseUrl);
+
+  // Dry run: report the validated plan and stop before any database write.
+  if (args.dryRun) {
+    console.log("Dry run complete. No database writes were made.");
+    console.log(`  target database: ${target}`);
+    console.log(`  dump:            ${dumpPath} (${manifest.format}, ${manifest.bytes} bytes)`);
+    console.log(`  tables:          ${manifest.tables.length}`);
+    console.log("  planned steps:");
+    console.log("    - restore the dump into the target database");
+    if (manifest.format === "custom") {
+      console.log("      pg_restore --clean --if-exists --no-owner --no-privileges");
+    } else {
+      console.log("      psql -v ON_ERROR_STOP=1 -f <dump>");
+    }
+    console.log("    - compare restored row counts with the manifest");
+    return;
+  }
+
+  // Step 2: confirm the target.
   if (!args.yes) {
     const ok = await confirm(
       `Restore backup of "${manifest.database}" into database "${target}"? This overwrites existing data. [y/N] `
