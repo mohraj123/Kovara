@@ -29,6 +29,7 @@ import {
 import { buildIdempotencyKey, deriveEventId } from "./idempotency";
 import { DeadLetterQueue, DeadLetterReason } from "./dead-letter";
 import { EventStore } from "./event-store";
+import { MetricDefinition, MetricsRegistry, metrics } from "./metrics";
 
     // current.requestCount++;
 export interface RawEvent {
@@ -48,6 +49,12 @@ export interface StreamConfig {
   contractId: string;
   startLedger: number;
   pollIntervalMs?: number;
+  /**
+   * BE-36: Optional metrics registry for event ingestion metrics. Defaults to
+   * the process-wide registry so `/metrics` and `/api/v1/metrics` expose them
+   * without extra wiring.
+   */
+  metricsRegistry?: MetricsRegistry;
   /**
    * BE-24: Maximum number of recent tx hashes to keep in the in-process
    * deduplication set.  Older entries are evicted in insertion order to
@@ -77,6 +84,133 @@ export interface StreamConfig {
    * the failure is inspectable and requeueable rather than only logged.
    */
   deadLetterQueue?: DeadLetterQueue;
+}
+
+/**
+ * BE-36: Event ingestion source and lag metric definitions.
+ *
+ * `source` metrics describe the health and freshness of the RPC provider:
+ * whether the last fetch worked, when it last succeeded, how many fetch cycles
+ * succeeded or failed, and which ledger the source reports as its latest.
+ *
+ * `lag` metrics describe how far the stream is behind the source. An idle
+ * stream (source reachable, no new events) has `ingest_lag_ledgers` at 0 and
+ * `ingest_source_up` at 1. A lagging stream has a positive ledger lag, so the
+ * two states are distinguishable from metrics alone. Every label set is
+ * bounded: `source` is the configured RPC host and `outcome` is one of
+ * `success` or `error`.
+ */
+export const INGEST_METRIC_DEFINITIONS: MetricDefinition[] = [
+  {
+    name: "ingest_source_up",
+    type: "gauge",
+    help: "1 when the last event source fetch succeeded, 0 otherwise.",
+    labelNames: ["source"],
+  },
+  {
+    name: "ingest_source_requests_total",
+    type: "counter",
+    help: "Total event source fetch cycles, by source and outcome.",
+    labelNames: ["source", "outcome"],
+  },
+  {
+    name: "ingest_source_last_success_timestamp_seconds",
+    type: "gauge",
+    help: "Unix time in seconds of the last successful event source fetch.",
+    labelNames: ["source"],
+  },
+  {
+    name: "ingest_source_latest_ledger",
+    type: "gauge",
+    help: "Latest ledger reported by the event source.",
+    labelNames: ["source"],
+  },
+  {
+    name: "ingest_processed_ledger",
+    type: "gauge",
+    help: "Highest ledger processed by the event stream.",
+    labelNames: ["source"],
+  },
+  {
+    name: "ingest_lag_ledgers",
+    type: "gauge",
+    help: "Ledgers between the latest source ledger and the processed ledger (0 when caught up).",
+    labelNames: ["source"],
+  },
+  {
+    name: "ingest_last_event_timestamp_seconds",
+    type: "gauge",
+    help: "Unix time in seconds when the stream last processed an event.",
+    labelNames: ["source"],
+  },
+];
+
+/** Ensure every ingestion metric is declared on `registry` (idempotent). */
+export function registerIngestMetrics(registry: MetricsRegistry): void {
+  for (const definition of INGEST_METRIC_DEFINITIONS) {
+    registry.define(definition);
+  }
+}
+
+/**
+ * Bounded label for an RPC source. Uses the URL host so credentials, paths and
+ * query strings never become label values; unparseable URLs map to a fixed
+ * `unknown` value instead of creating one series per bad config string.
+ */
+export function ingestionSourceLabel(rpcUrl: string): string {
+  try {
+    return new URL(rpcUrl).host || "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+/** Record one fetch cycle outcome for a source. */
+export function recordSourceFetch(
+  registry: MetricsRegistry,
+  source: string,
+  outcome: "success" | "error",
+  nowMs: number = Date.now()
+): void {
+  registry.increment("ingest_source_requests_total", { source, outcome });
+  registry.setGauge("ingest_source_up", outcome === "success" ? 1 : 0, { source });
+  if (outcome === "success") {
+    registry.setGauge(
+      "ingest_source_last_success_timestamp_seconds",
+      Math.floor(nowMs / 1000),
+      { source }
+    );
+  }
+}
+
+/**
+ * Record how far the stream is behind the source. `lag` is clamped at 0 so a
+ * source that briefly reports an older latest ledger never produces a
+ * negative lag; `lag === 0` means caught up (idle or fully processed), while
+ * `lag > 0` means the stream is lagging behind the source.
+ */
+export function recordSourceProgress(
+  registry: MetricsRegistry,
+  source: string,
+  latestLedger: number,
+  processedLedger: number
+): void {
+  registry.setGauge("ingest_source_latest_ledger", latestLedger, { source });
+  registry.setGauge("ingest_processed_ledger", processedLedger, { source });
+  registry.setGauge("ingest_lag_ledgers", Math.max(0, latestLedger - processedLedger), { source });
+}
+
+/** Record that the stream processed an event at `nowMs`. */
+export function recordEventProcessed(
+  registry: MetricsRegistry,
+  source: string,
+  nowMs: number = Date.now()
+): void {
+  registry.setGauge(
+    "ingest_last_event_timestamp_seconds",
+    Math.floor(nowMs / 1000),
+    { source }
+  );
 }
 
 export type EventHandler = (event: RawEvent) => Promise<void>;
@@ -321,6 +455,11 @@ async function runStream(
   signal: AbortSignal
 ): Promise<void> {
   const pollMs = config.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  // BE-36: register ingestion metrics on the configured registry (defaults to
+  // the process-wide one) and derive the bounded source label once.
+  const metricsRegistry = config.metricsRegistry ?? metrics;
+  registerIngestMetrics(metricsRegistry);
+  const source = ingestionSourceLabel(config.rpcUrl);
   // BE-003: clamp to at least 1 so a zero/negative/NaN size cannot evict the
   // entry just recorded and lose protection at the cursor boundary.
   const requestedCacheSize = Math.floor(config.dedupCacheSize ?? DEFAULT_DEDUP_CACHE_SIZE);
@@ -328,6 +467,13 @@ async function runStream(
   const deadLetterQueue = config.deadLetterQueue;
   let cursor: string | undefined;
   let startLedger = config.startLedger;
+  // BE-36: highest ledger the stream has fully processed; drives the lag gauge.
+  let processedLedger = config.startLedger;
+  const advanceProcessedLedger = (ledger: unknown): void => {
+    if (typeof ledger === "number" && Number.isInteger(ledger) && ledger > processedLedger) {
+      processedLedger = ledger;
+    }
+  };
 
   // BA-035: Progressive backoff across poll iterations. Grows on consecutive
   // failures up to MAX_BACKOFF_MS and resets after a successful fetch.
@@ -380,21 +526,30 @@ async function runStream(
       // BA-037: remember the cursor we are fetching from so we can detect
       // pagination that makes no forward progress.
       const fetchCursor = cursor;
-      const { events, latestLedger } = await withRetry(
-        () => fetchEvents(config.rpcUrl, config.contractId, startLedger, fetchCursor),
-        {
-          maxAttempts: 3,
-          baseDelayMs: 300,
-          backoffMultiplier: 2,
-          // #649: No isRetryable override — let classifyFailure decide. The
-          // previous hand-rolled predicate returned `true` for any non-Error
-          // and for messages it did not recognise, which retried permanent
-          // failures such as a malformed-response validation error.
-          operationLabel: "fetchEvents",
-          log: logger,
-          signal,
-        }
-      );
+      let fetchResult: EventsResult;
+      try {
+        fetchResult = await withRetry(
+          () => fetchEvents(config.rpcUrl, config.contractId, startLedger, fetchCursor),
+          {
+            maxAttempts: 3,
+            baseDelayMs: 300,
+            backoffMultiplier: 2,
+            // #649: No isRetryable override — let classifyFailure decide. The
+            // previous hand-rolled predicate returned `true` for any non-Error
+            // and for messages it did not recognise, which retried permanent
+            // failures such as a malformed-response validation error.
+            operationLabel: "fetchEvents",
+            log: logger,
+            signal,
+          }
+        );
+      } catch (fetchErr) {
+        recordSourceFetch(metricsRegistry, source, "error");
+        throw fetchErr;
+      }
+      recordSourceFetch(metricsRegistry, source, "success");
+      const { events, latestLedger } = fetchResult;
+      recordSourceProgress(metricsRegistry, source, latestLedger, processedLedger);
 
       // A successful fetch resets the progressive backoff (BA-035).
       consecutiveFailures = 0;
@@ -415,6 +570,7 @@ async function runStream(
             eventType: String((event as RawEvent).type),
           });
           cursor = (event as RawEvent).pagingToken;
+          advanceProcessedLedger((event as RawEvent).ledger);
           continue;
         }
 
@@ -429,6 +585,7 @@ async function runStream(
               `contract=${normalizedEvent.contractId} (expected ${config.contractId})`
           );
           cursor = normalizedEvent.pagingToken;
+          advanceProcessedLedger(normalizedEvent.ledger);
           continue;
         }
 
@@ -437,6 +594,7 @@ async function runStream(
           !config.eventTypeFilter.includes(normalizedEvent.topic[0] ?? "")
         ) {
           cursor = normalizedEvent.pagingToken;
+          advanceProcessedLedger(normalizedEvent.ledger);
           continue;
         }
 
@@ -447,6 +605,7 @@ async function runStream(
             txHash: normalizedEvent.txHash,
           });
           cursor = normalizedEvent.pagingToken;
+          advanceProcessedLedger(normalizedEvent.ledger);
           continue;
         }
 
@@ -474,6 +633,8 @@ async function runStream(
           });
           // Processing succeeded, so this event no longer owes a retry.
           deadLetterQueue?.reset(idempotencyKey);
+          advanceProcessedLedger(normalizedEvent.ledger);
+          recordEventProcessed(metricsRegistry, source);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           const reason: DeadLetterReason = isPermanentError(err)
@@ -535,6 +696,16 @@ async function runStream(
           }
         }
       }
+
+      // BE-36: when a page is drained without failure, the stream has reached
+      // the source head if the page was not full. Mark that ledger processed so
+      // the lag gauge returns to 0 for an idle (caught-up) stream instead of
+      // drifting behind `latestLedger`. A full page keeps the lag positive
+      // until pagination catches up.
+      if (!pageFailed && events.length < MAX_EVENTS_PER_PAGE) {
+        advanceProcessedLedger(latestLedger);
+      }
+      recordSourceProgress(metricsRegistry, source, latestLedger, processedLedger);
 
       // BE-001: events skipped above (invalid, other contract, filtered,
       // duplicate) advance the in-memory cursor without a save. Once the whole
