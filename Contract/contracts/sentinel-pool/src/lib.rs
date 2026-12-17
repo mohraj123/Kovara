@@ -83,6 +83,10 @@ pub enum Error {
     UnknownProof = 14,
     /// The evidence is missing a proof reference or a URI.
     InvalidEvidence = 15,
+    /// No pending threshold update is scheduled for activation.
+    ThresholdUpdateNotPending = 16,
+    /// The scheduled activation ledger has not been reached yet.
+    ThresholdActivationTooEarly = 17,
 }
 
 #[contracttype]
@@ -107,6 +111,8 @@ pub enum DataKey {
     Governance,
     /// Appeal window in ledger sequence numbers.
     AppealWindow,
+    /// Pending timelocked threshold update awaiting activation.
+    PendingThreshold,
 }
 
 /// The lifecycle of a single slash.
@@ -188,12 +194,30 @@ pub struct WithdrawnEvent {
     pub remaining: i128,
 }
 
+/// A governance threshold update scheduled for future activation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingThresholdUpdate {
+    pub threshold: u32,
+    pub activate_at: u64,
+}
+
 #[contractevent]
 #[derive(Clone)]
 pub struct ThresholdUpdatedEvent {
     #[topic]
     pub actor: Address,
     pub threshold: u32,
+}
+
+/// Emitted when the admin schedules a timelocked threshold update.
+#[contractevent]
+#[derive(Clone)]
+pub struct ThresholdUpdateScheduledEvent {
+    #[topic]
+    pub actor: Address,
+    pub threshold: u32,
+    pub activate_at: u64,
 }
 
 /// Emitted when a slash is applied.
@@ -520,6 +544,73 @@ impl SentinelPool {
         ThresholdUpdatedEvent {
             actor: admin.clone(),
             threshold,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Schedule a governance threshold update to be activated at or after `activate_at`.
+    pub fn schedule_threshold_update(
+        env: Env,
+        admin: Address,
+        threshold: u32,
+        activate_at: u64,
+    ) -> Result<(), Error> {
+        if threshold == 0 {
+            return Err(Error::InvalidThreshold);
+        }
+
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+
+        let pending = PendingThresholdUpdate {
+            threshold,
+            activate_at,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingThreshold, &pending);
+
+        ThresholdUpdateScheduledEvent {
+            actor: admin,
+            threshold,
+            activate_at,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Return the currently scheduled threshold update, if any.
+    pub fn pending_threshold_update(env: Env) -> Option<PendingThresholdUpdate> {
+        env.storage().instance().get(&DataKey::PendingThreshold)
+    }
+
+    /// Activate a previously scheduled threshold update once its activation ledger is reached.
+    pub fn activate_threshold_update(env: Env, admin: Address) -> Result<(), Error> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+
+        let pending: PendingThresholdUpdate = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingThreshold)
+            .ok_or(Error::ThresholdUpdateNotPending)?;
+
+        let now = u64::from(env.ledger().sequence());
+        if now < pending.activate_at {
+            return Err(Error::ThresholdActivationTooEarly);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::Threshold, &pending.threshold);
+        env.storage().instance().remove(&DataKey::PendingThreshold);
+
+        ThresholdUpdatedEvent {
+            actor: admin,
+            threshold: pending.threshold,
         }
         .publish(&env);
 
