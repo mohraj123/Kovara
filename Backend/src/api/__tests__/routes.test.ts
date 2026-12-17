@@ -19,6 +19,7 @@ function makeMockDb(): jest.Mocked<Database> {
     deleteFollow: jest.fn(),
     insertPost: jest.fn(),
     markPostDeleted: jest.fn(),
+    listPostEdits: jest.fn().mockResolvedValue({ edits: [], total: 0 }),
     incrementPostLikeCount: jest.fn(),
     addPostTipTotal: jest.fn(),
     getPost: jest.fn(),
