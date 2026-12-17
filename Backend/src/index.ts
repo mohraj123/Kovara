@@ -46,7 +46,7 @@ import { randomUUID } from "crypto";
 import { streamEvents, EventHandler, RawEvent } from "./stream";
 import { createApp, AuthMiddleware } from "./api";
 import { runMigrations } from "./migrate";
-import { PostgresDatabase } from "./db";
+import { PostgresDatabase, createShutdownHandler } from "./db";
 import { EventStore } from "./event-store";
 import { withRetry } from "./retry";
 import { RewardStore } from "./rewards/store";
@@ -682,7 +682,37 @@ async function main(): Promise<void> {
 
     console.log(`[indexer] API server ready at http://${HOST}:${PORT} (replay mode)`);
 
-    const signal = new AbortController().signal;
+    const replayAbort = new AbortController();
+    const shutdown = createShutdownHandler({
+      pool: pgPool,
+      server,
+      onShutdown: () => {
+        replayAbort.abort();
+      },
+      onComplete: (shutdownSignal) => {
+        if (shutdownSignal === "replay_failed") {
+          // Let the error propagate to main().catch(), which logs it and exits 1.
+          return;
+        }
+        if (shutdownSignal !== "replay_complete") {
+          logger.info("replay_shutdown", { signal: shutdownSignal });
+        }
+        process.exit(0);
+      },
+      onError: (err, shutdownSignal) => {
+        logger.warn("replay_shutdown_error", { signal: shutdownSignal, error: String(err) });
+      },
+    });
+
+    // Install signal handlers before replay starts so SIGTERM/SIGINT can abort
+    // a long replay and close server + pool exactly once.
+    process.on("SIGTERM", () => {
+      void shutdown("SIGTERM");
+    });
+    process.on("SIGINT", () => {
+      void shutdown("SIGINT");
+    });
+
     const { replayLedgerRange } = await import("./stream");
 
     // BA-029: persistence and handling travel together under explicit processing
@@ -694,39 +724,39 @@ async function main(): Promise<void> {
       // effects are accounted for even if this process crashes mid-dispatch.
       void event;
     };
-    await replayLedgerRange(
-      {
-        rpcUrl: STELLAR_RPC_URL,
-        contractId: CONTRACT_ID,
-        startLedger: replayStart,
-        endLedger: replayEnd,
-      },
-      async (event) => {
-        await processEvent(event, dispatch);
-      },
-      signal,
-    );
+    let replayError: unknown;
+    try {
+      await replayLedgerRange(
+        {
+          rpcUrl: STELLAR_RPC_URL,
+          contractId: CONTRACT_ID,
+          startLedger: replayStart,
+          endLedger: replayEnd,
+        },
+        async (event) => {
+          await processEvent(event, dispatch);
+        },
+        replayAbort.signal,
+      );
 
-    const recovered = await recoverPendingEvents(dispatch);
-    if (recovered > 0) {
-      console.log(`[indexer] Recovery reprocessed ${recovered} unfinished event(s)`);
+      const recovered = await recoverPendingEvents(dispatch);
+      if (recovered > 0) {
+        console.log(`[indexer] Recovery reprocessed ${recovered} unfinished event(s)`);
+      }
+
+      console.log("[indexer] Replay complete");
+    } catch (err) {
+      if (!replayAbort.signal.aborted) {
+        replayError = err;
+      } else {
+        runLogger.info("replay_aborted", { reason: "shutdown signal" });
+      }
+    } finally {
+      // Normal completion, a signal, and a failure all converge on the same
+      // idempotent shutdown: server closes once, then the database pool ends once.
+      await shutdown(replayError ? "replay_failed" : "replay_complete");
     }
-
-    console.log("[indexer] Replay complete");
-
-    // BA-009: Close the database pool so the process can exit cleanly.
-    // Previously only the HTTP server was closed, leaving pg connections open.
-    const closeReplay = (signal?: string) => {
-      server.close(async () => {
-        await pgPool.end().catch(() => {});
-        if (signal) logger.info("replay_shutdown", { signal });
-        process.exit(0);
-      });
-    };
-
-    process.on("SIGTERM", () => closeReplay("SIGTERM"));
-    process.on("SIGINT", () => closeReplay("SIGINT"));
-    closeReplay();
+    if (replayError) throw replayError;
     return;
   }
 
@@ -858,28 +888,35 @@ async function main(): Promise<void> {
 
   console.log(`[indexer] Server ready at http://${HOST}:${PORT}`);
 
-  // BA-008: Guard against concurrent signals racing to close the same server
-  // more than once. A single `shuttingDown` flag ensures only the first signal
-  // triggers cleanup; subsequent signals are no-ops.
-  let shuttingDown = false;
-  const shutdown = (signal: string) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    logger.info("shutdown_initiated", { signal });
-    abortController.abort();
-    // #651 / #669: stop the timers before closing the pool, so a tick cannot
-    // start a query against a pool that is already closing.
-    aggregationScheduler.stop();
-    reconciliationScheduler.stop();
-    server.close(async () => {
-      await pgPool.end().catch(() => {});
+  // BA-008: Guard against concurrent signals racing to close resources more
+  // than once. The handler returns the same promise for repeated signals, so
+  // server.close and pgPool.end each run exactly once.
+  const shutdown = createShutdownHandler({
+    pool: pgPool,
+    server,
+    onShutdown: (signal) => {
+      logger.info("shutdown_initiated", { signal });
+      abortController.abort();
+      // #651 / #669: stop the timers before closing the pool, so a tick cannot
+      // start a query against a pool that is already closing.
+      aggregationScheduler.stop();
+      reconciliationScheduler.stop();
+    },
+    onComplete: (signal) => {
       logger.info("shutdown_complete", { signal });
       process.exit(0);
-    });
-  };
+    },
+    onError: (err, signal) => {
+      logger.warn("shutdown_error", { signal, error: String(err) });
+    },
+  });
 
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
-  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => {
+    void shutdown("SIGTERM");
+  });
+  process.on("SIGINT", () => {
+    void shutdown("SIGINT");
+  });
 }
 
 main().catch((err) => {
