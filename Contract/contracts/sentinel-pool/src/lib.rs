@@ -898,6 +898,79 @@ impl SentinelPool {
 
         records.get(proof_ref)
     }
+
+    pub fn slash_history(
+        env: Env,
+        sentinel: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<SlashRecord>, Error> {
+        if limit == 0 || limit > 50 {
+            return Err(Error::InvalidAmount);
+        }
+        let records: Map<String, SlashRecord> = env
+            .storage()
+            .instance()
+            .get(&DataKey::SlashProofs)
+            .unwrap_or_else(|| Map::new(&env));
+        let mut page = Vec::new(&env);
+        let mut matched: u32 = 0;
+        let keys = records.keys();
+        let mut i: u32 = 0;
+        let total = keys.len();
+        while i < total {
+            let key = keys.get(i).unwrap();
+            if let Some(record) = records.get(key) {
+                if record.sentinel == sentinel {
+                    if matched >= offset && page.len() < limit {
+                        page.push_back(record);
+                    }
+                    matched += 1;
+                    if page.len() == limit {
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        Ok(page)
+    }
+
+    pub fn unresolved_slash_cases(
+        env: Env,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<SlashRecord>, Error> {
+        if limit == 0 || limit > 50 {
+            return Err(Error::InvalidAmount);
+        }
+        let records: Map<String, SlashRecord> = env
+            .storage()
+            .instance()
+            .get(&DataKey::SlashProofs)
+            .unwrap_or_else(|| Map::new(&env));
+        let mut page = Vec::new(&env);
+        let mut matched: u32 = 0;
+        let keys = records.keys();
+        let mut i: u32 = 0;
+        let total = keys.len();
+        while i < total {
+            let key = keys.get(i).unwrap();
+            if let Some(record) = records.get(key) {
+                if record.outcome == SlashOutcome::Pending {
+                    if matched >= offset && page.len() < limit {
+                        page.push_back(record);
+                    }
+                    matched += 1;
+                    if page.len() == limit {
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        Ok(page)
+    }
 }
 
 #[cfg(test)]
