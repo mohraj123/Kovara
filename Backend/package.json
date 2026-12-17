@@ -12,6 +12,7 @@
     "openapi:generate": "node scripts/generate-openapi.js",
     "start": "node dist/index.js",
     "test": "jest",
+    "migrate:validate": "ts-node -e \"require('./src/migrate').validateMigrationsDir()\"",
     "backup": "node scripts/backup.js",
     "backup:validate": "node scripts/validate-backup.js",
     "restore": "node scripts/restore.js",

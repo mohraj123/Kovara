@@ -181,6 +181,9 @@ export interface AppOptions {
    * #659: the paginated, filtered submission feed.
   */
   submissionFeed?: PostgresSubmissionFeed;
+  /** How long `/ready` waits for the database before reporting not ready. */
+  readinessTimeoutMs?: number;
+
   /** Activity feed store, mounted when supplied. */
   activityFeed?: import("../submissions/activity").PostgresActivityFeed;
 
@@ -324,6 +327,38 @@ export function createApp(db: Database, options: AppOptions = {}): express.Appli
       status,
       uptime: process.uptime(),
       db: dbStatus,
+    });
+  });
+
+  // ── Readiness (unlimited) ───────────────────────────────────────────────────
+  // Unlike `/health` (liveness, unchanged above) this answers 503 when the
+  // database is unreachable or too slow to take traffic.
+  app.get("/ready", async (_req: Request, res: Response): Promise<void> => {
+    const startedAt = Date.now();
+    let timer: NodeJS.Timeout | undefined;
+    let database: "ok" | "unavailable" | "timeout" = "ok";
+    try {
+      const probe = options.pool
+        ? options.pool.query("SELECT 1")
+        : db.getProfile("__readiness_probe__");
+      await Promise.race([
+        probe,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            database = "timeout";
+            reject(new Error("readiness probe timed out"));
+          }, options.readinessTimeoutMs ?? 2_000);
+        }),
+      ]);
+    } catch {
+      if (database === "ok") database = "unavailable";
+    } finally {
+      clearTimeout(timer);
+    }
+    const ready = (database as string) === "ok";
+    res.status(ready ? 200 : 503).json({
+      status: ready ? "ready" : "not_ready",
+      checks: { database: { status: database, latencyMs: Date.now() - startedAt } },
     });
   });
 

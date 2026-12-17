@@ -137,3 +137,24 @@ describe("metrics token guard (#679)", () => {
     ).toBe(200);
   });
 });
+
+describe("GET /ready", () => {
+  it("is ready when the database answers", async () => {
+    const res = await request(createApp(makeMockDb())).get("/ready");
+    expect(res.status).toBe(200);
+    expect(res.body.checks.database.status).toBe("ok");
+  });
+
+  it("fails promptly for a hung database while liveness stays 200", async () => {
+    const db = makeMockDb();
+    db.getProfile.mockImplementation(() => new Promise<never>(() => {}));
+    const app = createApp(db, { readinessTimeoutMs: 20 });
+
+    const res = await request(app).get("/ready");
+    expect(res.status).toBe(503);
+    expect(res.body.checks.database.status).toBe("timeout");
+
+    db.getProfile.mockRejectedValue(new Error("down"));
+    expect((await request(app).get("/health")).status).toBe(200);
+  });
+});

@@ -72,6 +72,27 @@ touch migrations/006_description.sql
 # Write your DDL, then restart the indexer.
 ```
 
+### Validating and recovering
+
+Run before committing a migration:
+
+```bash
+npm run migrate:validate
+```
+
+It checks file names, rejects `BEGIN`/`COMMIT`/`ROLLBACK`, and requires a
+`-- destructive-ok: <reason>` comment for `DROP TABLE`, `DROP COLUMN` or `TRUNCATE`.
+
+There are no down migrations. To recover:
+
+1. Stop the indexer so nothing else migrates.
+2. A migration that fails is rolled back and skipped with a warning; fix the
+   file and restart.
+3. A bad migration that already applied: add a new forward migration that undoes
+   it. Never edit or delete an applied file, or startup fails on drift.
+4. If data was lost, restore the last backup (`npm run restore`) and check it
+   with `npm run backup:validate`.
+
 ## Schema Versioning
 
 The indexer uses a `schema_version` table to track which migrations have been applied:

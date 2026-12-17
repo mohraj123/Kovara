@@ -180,3 +180,37 @@ describe("migration checksum drift detection (#1037)", () => {
     ).toThrow(/checksum drift.*010_test\.sql.*expected.*got/);
   });
 });
+
+describe("migration safety", () => {
+  const { readdirSync } = require("fs");
+  const migrate = require("../migrate");
+
+  it("accepts the committed migrations", () => {
+    const files = readdirSync(MIGRATIONS_DIR).filter((f: string) => f.endsWith(".sql"));
+    expect(migrate.validateMigrations(files)).toEqual([]);
+  });
+
+  it("flags unmarked destructive statements and transaction control", () => {
+    const sql = "BEGIN;\nDROP TABLE posts;";
+    expect(migrate.validateMigrations(["017_bad.sql"], () => sql)).toHaveLength(2);
+  });
+
+  it("rejects an applied migration whose file disappeared", () => {
+    expect(() => migrate.assertNoMissingMigrations([], new Map([["010_gone", "abc"]]))).toThrow(
+      /010_gone/
+    );
+  });
+
+  it("creates the schema table only while holding the lock", async () => {
+    const statements: string[] = [];
+    const client = {
+      query: jest.fn(async (sql: string) => {
+        statements.push(sql);
+        return { rows: sql.includes("pg_try_advisory_lock") ? [{ acquired: true }] : [] };
+      }),
+      release: jest.fn(),
+    };
+    await migrate.runMigrations({ connect: async () => client }, { listFiles: () => [] });
+    expect(statements[0]).toContain("pg_try_advisory_lock");
+  });
+});
