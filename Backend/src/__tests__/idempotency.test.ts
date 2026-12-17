@@ -242,5 +242,19 @@ describe("transactional checkpoint", () => {
     expect(statements[statements.length - 1]).toBe("ROLLBACK");
     expect(statements).not.toContain("COMMIT");
     expect(client.release).toHaveBeenCalled();
+describe("BoundedDedupSet", () => {
+  const { BoundedDedupSet, MAX_DEDUP_CACHE_SIZE } = require("../stream");
+
+  it("never grows past its capacity and evicts the oldest id", () => {
+    const seen = new BoundedDedupSet(2);
+    ["a", "b", "b", "c"].forEach((id) => seen.add(id));
+    expect(seen.size).toBe(2);
+    expect(seen.has("a")).toBe(false);
+    expect(seen.has("c")).toBe(true);
+  });
+
+  it("clamps unreasonable sizes", () => {
+    expect(new BoundedDedupSet(1e12).capacity).toBe(MAX_DEDUP_CACHE_SIZE);
+    expect(new BoundedDedupSet(0).capacity).toBeGreaterThan(0);
   });
 });

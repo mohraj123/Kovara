@@ -4,9 +4,18 @@
  * Usage:
  *   DATABASE_URL=postgresql://… node scripts/backup.js [--out DIR] [--format custom|plain]
  *
+ * Optional encryption configuration:
+ *   BACKUP_ENCRYPTION_KEY=...        key supplied directly
+ *   BACKUP_ENCRYPTION_KEY_FILE=path  read the key from a file instead
+ *
+ * When a key is configured the dump is encrypted with AES-256-GCM and the
+ * manifest records the encryption metadata; the checksum and size in the
+ * manifest still describe the plaintext dump so restore can prove the
+ * decrypted bytes are intact. Keys are never written to the manifest or dump.
+ *
  * Writes two files into the output directory (default `./backups`):
  *
- *   kovara-<timestamp>.dump      the pg_dump output
+ *   kovara-<timestamp>.dump      the pg_dump output (encrypted when a key is set)
  *   kovara-<timestamp>.manifest.json   the manifest (checksum + row counts)
  *
  * The manifest is what makes the backup a controlled process rather than a
@@ -21,9 +30,10 @@ const {
   databaseName,
   run,
   readTableCounts,
+  loadEncryptionKey,
   writeManifest,
 } = require("./backup-lib");
-const { buildManifest } = require("../dist/backup/backup");
+const { buildManifest, encryptBackupDump } = require("../dist/backup/backup");
 
 function parseArgs(argv) {
   const args = { out: "backups", format: "custom" };
@@ -45,6 +55,7 @@ function parseArgs(argv) {
 function main() {
   const args = parseArgs(process.argv.slice(2));
   const databaseUrl = requireDatabaseUrl();
+  const encryptionKey = loadEncryptionKey();
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const base = path.join(args.out, `kovara-${stamp}`);
@@ -63,7 +74,15 @@ function main() {
   if (args.format === "custom") dumpArgs.push("--format=custom");
   else dumpArgs.push("--format=plain");
   const dump = run("pg_dump", dumpArgs);
-  fs.writeFileSync(dumpPath, dump);
+
+  let stored = dump;
+  let encryption;
+  if (encryptionKey) {
+    const encrypted = encryptBackupDump(dump, encryptionKey);
+    stored = encrypted.data;
+    encryption = encrypted.encryption;
+  }
+  fs.writeFileSync(dumpPath, stored);
 
   const manifest = buildManifest({
     createdAt: new Date(),
@@ -71,12 +90,16 @@ function main() {
     format: args.format,
     dump,
     tables,
+    ...(encryption ? { encryption } : {}),
   });
   writeManifest(manifestPath, manifest);
 
-  console.log(`Backup written: ${dumpPath} (${manifest.bytes} bytes)`);
+  console.log(`Backup written: ${dumpPath} (${manifest.bytes} bytes${encryption ? ", encrypted" : ""})`);
   console.log(`Manifest written: ${manifestPath}`);
   console.log(`sha256: ${manifest.sha256}`);
+  if (encryption) {
+    console.log(`encryption: ${encryption.algorithm} (${encryption.kdf})`);
+  }
   console.log(`Tables recorded: ${manifest.tables.length}`);
 }
 

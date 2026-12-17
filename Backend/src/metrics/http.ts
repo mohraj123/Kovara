@@ -9,25 +9,30 @@
  *     the instantaneous concurrency);
  *   - **errors** -> `http_errors_total`, labelled by status.
  *
- * ## Why the route label is normalized
+ * ## Why the route label is bounded
  *
  * A metric label may only take a bounded set of values. Labelled by the raw
- * path, every distinct address or id would create a new time series and the
- * registry would grow until the process died — a self-inflicted denial of
- * service that looks like a memory leak. `normalizeRoute` therefore reduces a
- * path to its matched route pattern (`/api/v1/profiles/:address`) or, when no
- * route matched, replaces dynamic-looking segments with `:id`. Cardinality is
- * then bounded by the number of routes, not by the size of the database.
+ * path, every distinct address, id or random URL would create a new time
+ * series and the registry would grow until the process died — a self-inflicted
+ * denial of service that looks like a memory leak. `normalizeRoute` therefore
+ * reduces a request to its matched route pattern (`/api/v1/profiles/:address`)
+ * or to the single fixed label `unmatched` when no route matched. Cardinality
+ * is then bounded by the number of routes defined in the app, not by the
+ * number of URLs a client can invent. The `method` and `status` labels are
+ * bounded the same way.
  */
 import type { NextFunction, Request, RequestHandler, Response } from "express";
 import { DEFAULT_LATENCY_BUCKETS_MS, MetricDefinition, MetricsRegistry } from "./registry";
 
-/** Stellar public keys are collapsed out of the route label. */
-const ADDRESS_SEGMENT = /^G[A-Z2-7]{55}$/;
-/** Pure digits are ids/cursors; collapse them too. */
-const NUMERIC_SEGMENT = /^\d+$/;
-/** How many concrete path segments to keep before collapsing the tail. */
-const MAX_CONCRETE_SEGMENTS = 4;
+/** Fixed route label used for every request that matched no route. */
+export const UNMATCHED_ROUTE = "unmatched";
+/** Fixed method label used for non-standard HTTP methods. */
+export const OTHER_METHOD = "OTHER";
+/** Fixed status label used for a status code outside the HTTP range. */
+export const UNKNOWN_STATUS = "unknown";
+
+/** HTTP methods that keep their own bounded label value. */
+const KNOWN_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
 
 export const HTTP_METRIC_DEFINITIONS: MetricDefinition[] = [
   {
@@ -86,29 +91,40 @@ export const HTTP_METRIC_DEFINITIONS: MetricDefinition[] = [
  * Reduce a request to a bounded route label.
  *
  * A matched route is preferred (`req.route.path`), because Express already knows
- * the pattern and it cannot drift from the router. For an unmatched request the
- * raw path is normalized: wallet addresses and numeric segments become `:id`,
- * and anything past the concrete-segment budget is collapsed into `/*` so an
- * arbitrarily deep path cannot create an unbounded label.
+ * the pattern and it cannot drift from the router. Every unmatched request maps
+ * to one fixed label (`unmatched`): an arbitrary URL path can contain any
+ * string, so keeping any part of it would let a client create unlimited
+ * distinct `route` label values (and therefore unlimited time series).
  */
-export function normalizeRoute(req: Pick<Request, "route" | "baseUrl" | "path">): string {
+export function normalizeRoute(
+  req: Pick<Request, "route" | "baseUrl" | "path">
+): string {
   const matched = req.route as { path?: string } | undefined;
   if (matched?.path) {
     return `${req.baseUrl ?? ""}${matched.path}` || "/";
   }
+  return UNMATCHED_ROUTE;
+}
 
-  const rawPath = (req.path ?? "/").split("?")[0];
-  const segments = rawPath.split("/").filter((segment) => segment !== "");
-  if (segments.length === 0) return "/";
+/**
+ * Bound the HTTP method label to the standard method list. Unusual or
+ * extension methods are grouped under `OTHER`, so arbitrary method tokens
+ * cannot grow label cardinality.
+ */
+export function normalizeMethod(method: string | undefined): string {
+  const upper = (method ?? "GET").toUpperCase();
+  return KNOWN_METHODS.has(upper) ? upper : OTHER_METHOD;
+}
 
-  const normalized = segments.map((segment) =>
-    ADDRESS_SEGMENT.test(segment) || NUMERIC_SEGMENT.test(segment) ? ":id" : segment
-  );
-
-  if (normalized.length > MAX_CONCRETE_SEGMENTS) {
-    return `/${normalized.slice(0, MAX_CONCRETE_SEGMENTS).join("/")}/*`;
-  }
-  return `/${normalized.join("/")}`;
+/**
+ * Bound the status label to valid HTTP status codes (100-599). Node sets a
+ * numeric status code, but clamping keeps the label bounded even if a handler
+ * assigns an out-of-range value.
+ */
+export function normalizeStatus(statusCode: number): string {
+  return Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599
+    ? String(statusCode)
+    : UNKNOWN_STATUS;
 }
 
 export interface MetricsMiddlewareOptions {
@@ -155,9 +171,9 @@ export function createMetricsMiddleware(options: MetricsMiddlewareOptions): Requ
       recorded = true;
 
       const durationMs = Math.max(0, now() - startedAt);
-      const method = req.method ?? "GET";
+      const method = normalizeMethod(req.method);
       const route = normalizeRoute(req);
-      const status = String(res.statusCode);
+      const status = normalizeStatus(res.statusCode);
 
       registry.increment("http_requests_total", { method, route, status });
       registry.observe("http_request_duration_ms", durationMs, { method, route });

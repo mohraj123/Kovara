@@ -17,6 +17,8 @@ function loadRestoredCounts(countsPath) {
   // Count only tables that exist, so a missing one is reported by name.
   return readExactTableCounts(url, readTableCounts(url));
 }
+const { readManifest, loadEncryptionKey } = require("./backup-lib");
+const { verifyBackup, parseManifest } = require("../dist/backup/backup");
 
 function main() {
   const { verifyManifest, parseManifest, validateRestore } = require("../dist/backup/backup");
@@ -35,6 +37,9 @@ function main() {
   const failures = [...verifyManifest(manifest, fs.readFileSync(dumpPath)).failures];
   const restored = loadRestoredCounts(countsPath);
   if (restored) failures.push(...validateRestore(manifest, restored).failures);
+  const dump = fs.readFileSync(dumpPath);
+  const encryptionKey = loadEncryptionKey();
+  const result = verifyBackup(manifest, dump, encryptionKey);
 
   if (failures.length === 0) {
     console.log(`OK: ${dumpPath} matches ${manifestPath}`);
@@ -44,6 +49,9 @@ function main() {
     console.log(`  sha256:   ${manifest.sha256}`);
     console.log(`  tables:   ${manifest.tables.length}`);
     console.log(`  restore:  ${restored ? "row counts verified" : "not checked"}`);
+    if (manifest.encryption) {
+      console.log(`  encrypted: ${manifest.encryption.algorithm} (${manifest.encryption.kdf})`);
+    }
     return;
   }
 

@@ -27,6 +27,7 @@ import {
   DeadLetterReason,
   DeadLetterRow,
   DeadLetterStore,
+  RequeueProvenance,
 } from "../dead-letter";
 import {
   AggregationRun,
@@ -168,6 +169,8 @@ export class PostgresDeadLetterStore implements DeadLetterStore {
         entry.attempts,
       ]
     );
+    // 'dead' is not claimable, so startup recovery will not replay it.
+    await this.pool.query(`UPDATE events SET status = 'dead' WHERE event_id = $1`, [entry.eventId]);
   }
 
   async list(
@@ -195,14 +198,30 @@ export class PostgresDeadLetterStore implements DeadLetterStore {
     };
   }
 
-  async requeue(idempotencyKey: string): Promise<boolean> {
+  async requeue(idempotencyKey: string, provenance?: RequeueProvenance): Promise<boolean> {
+    // One statement, so the release and its audit row commit together.
     const result = await this.pool.query(
       `
-      UPDATE event_dead_letters
-      SET requeued_at = NOW()
-      WHERE idempotency_key = $1 AND requeued_at IS NULL
+      WITH released AS (
+        UPDATE event_dead_letters
+        SET requeued_at = NOW()
+        WHERE idempotency_key = $1 AND requeued_at IS NULL
+        RETURNING event_id
+      ), reopened AS (
+        UPDATE events SET status = 'pending'
+        WHERE event_id IN (SELECT event_id FROM released) AND status = 'dead'
+      )
+      INSERT INTO event_dead_letter_requeues
+        (idempotency_key, requested_by, reason, source, requested_at)
+      SELECT $1, $2, $3, $4, $5 FROM released
       `,
-      [idempotencyKey]
+      [
+        idempotencyKey,
+        provenance?.requestedBy ?? "unknown",
+        provenance?.reason ?? "unspecified",
+        provenance?.source ?? "unknown",
+        provenance?.requestedAt ?? new Date(),
+      ]
     );
     return (result.rowCount ?? 0) === 1;
   }
