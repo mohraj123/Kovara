@@ -10,8 +10,8 @@
  * before the day it is needed.
  */
 const fs = require("node:fs");
-const { readManifest } = require("./backup-lib");
-const { verifyManifest, parseManifest } = require("../dist/backup/backup");
+const { readManifest, loadEncryptionKey } = require("./backup-lib");
+const { verifyBackup, parseManifest } = require("../dist/backup/backup");
 
 function main() {
   const [dumpPath, manifestPath] = process.argv.slice(2);
@@ -27,7 +27,8 @@ function main() {
 
   const manifest = readManifest(manifestPath, parseManifest);
   const dump = fs.readFileSync(dumpPath);
-  const result = verifyManifest(manifest, dump);
+  const encryptionKey = loadEncryptionKey();
+  const result = verifyBackup(manifest, dump, encryptionKey);
 
   if (result.ok) {
     console.log(`OK: ${dumpPath} matches ${manifestPath}`);
@@ -36,6 +37,9 @@ function main() {
     console.log(`  bytes:    ${manifest.bytes}`);
     console.log(`  sha256:   ${manifest.sha256}`);
     console.log(`  tables:   ${manifest.tables.length}`);
+    if (manifest.encryption) {
+      console.log(`  encrypted: ${manifest.encryption.algorithm} (${manifest.encryption.kdf})`);
+    }
     return;
   }
 
