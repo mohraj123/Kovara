@@ -1,31 +1,46 @@
-import React from 'react';
-import { useWallet } from '../../providers/WalletProvider';
+"use client";
 
-export const TransactionForm: React.FC = () => {
-  const { address, validateNetwork, connectWallet } = useWallet();
+import { useState, type FormEvent } from "react";
+import { TransactionError } from "./FieldError";
 
-  const handleSubmitTransaction = async (e: React.FormEvent) => {
+interface TransactionFormProps {
+  /** Signs and submits the transaction. Throw to report a failure. */
+  onSubmit: () => Promise<void>;
+  label?: string;
+  disabled?: boolean;
+}
+
+export function TransactionForm({
+  onSubmit,
+  label = "Submit Transaction",
+  disabled = false,
+}: TransactionFormProps) {
+  const [error, setError] = useState<unknown>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-
-    if (!address) {
-      await connectWallet();
-      return;
+    setError(null);
+    setSubmitting(true);
+    try {
+      await onSubmit();
+    } catch (err) {
+      setError(err ?? "");
+    } finally {
+      setSubmitting(false);
     }
-
-    // Guard: Block signing if wallet network differs from Soroban endpoint configuration
-    if (!validateNetwork()) {
-      return;
-    }
-
-    // Proceed with transaction submission flow
-    console.log('Executing transaction on verified network...');
-  };
+  }
 
   return (
-    <form onSubmit={handleSubmitTransaction} className="space-y-4">
-      <button type="submit" className="w-full bg-blue-600 text-white py-2 rounded-md">
-        {address ? 'Submit Transaction' : 'Connect Wallet'}
+    <form onSubmit={handleSubmit} className="space-y-4">
+      <TransactionError error={error} />
+      <button
+        type="submit"
+        disabled={disabled || submitting}
+        className="w-full rounded-md bg-blue-600 py-2 text-white disabled:opacity-60"
+      >
+        {submitting ? "Submitting\u2026" : label}
       </button>
     </form>
   );
-};
+}

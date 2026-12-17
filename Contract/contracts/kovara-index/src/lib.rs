@@ -72,7 +72,9 @@
 //! [`UPDATER_ROTATION_DELAY`] seconds later. Until that valid acceptance the
 //! active updater remains in control and the nominee cannot publish.
 
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Symbol};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, Symbol, Vec,
+};
 
 // ── Identifier registry ──────────────────────────────────────────────────────
 
@@ -277,6 +279,20 @@ pub enum DataKey {
     PendingUpdater,
     /// `(country, date)` → confidence metadata from the initial publication.
     DailyMetadata(Symbol, u64),
+    SourceCommitment(Symbol, u64),
+}
+
+/// Largest number of revisions returned by one `get_revision_page` call.
+pub const MAX_REVISION_PAGE: u32 = 20;
+
+/// One page of a `(country, date)` revision history, oldest first.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RevisionPage {
+    pub revisions: Vec<Revision>,
+    /// Cursor for the following page, or `None` at the end of the history.
+    pub next_cursor: Option<u32>,
+    pub total: u32,
 }
 
 #[contract]
@@ -1186,5 +1202,70 @@ mod tests {
             client.get_fresh_daily_index(&country, &2, &2_000),
             Some(1_200)
         );
+    }
+}
+
+#[contractimpl]
+impl KovaraIndex {
+    /// Publish a daily index together with a commitment to the source data it
+    /// was computed from (for example a SHA-256 of the input set).
+    ///
+    /// The commitment shares the value's write-once rule: it is stored only on
+    /// first publication, so a replay is refused with `DuplicateWrite`, and
+    /// corrections leave it unchanged. It is emitted as a `src_cmt` event.
+    pub fn set_daily_index_with_commitment(
+        env: Env,
+        updater: Address,
+        country: Symbol,
+        date: u64,
+        value: i128,
+        commitment: BytesN<32>,
+    ) -> Result<(), Error> {
+        Self::set_daily_index(env.clone(), updater, country.clone(), date, value)?;
+        env.storage().persistent().set(
+            &DataKey::SourceCommitment(country.clone(), date),
+            &commitment,
+        );
+        env.events().publish(
+            (soroban_sdk::symbol_short!("src_cmt"), country, date),
+            commitment,
+        );
+        Ok(())
+    }
+
+    /// The source commitment for a published value, if it was given one.
+    pub fn get_source_commitment(env: Env, country: Symbol, date: u64) -> Option<BytesN<32>> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SourceCommitment(country, date))
+    }
+
+    /// Read a page of the revision history, oldest first. Revisions are only
+    /// appended, so a cursor keeps pointing at the same entry. `limit` is
+    /// clamped to `1..=MAX_REVISION_PAGE`.
+    pub fn get_revision_page(
+        env: Env,
+        country: Symbol,
+        date: u64,
+        cursor: u32,
+        limit: u32,
+    ) -> RevisionPage {
+        let total = Self::get_revision_count(env.clone(), country.clone(), date);
+        let end = cursor
+            .saturating_add(limit.clamp(1, MAX_REVISION_PAGE))
+            .min(total);
+        let mut revisions = Vec::new(&env);
+        for index in cursor..end {
+            if let Some(revision) =
+                Self::get_revision(env.clone(), country.clone(), date, index)
+            {
+                revisions.push_back(revision);
+            }
+        }
+        RevisionPage {
+            revisions,
+            next_cursor: if end < total { Some(end) } else { None },
+            total,
+        }
     }
 }
