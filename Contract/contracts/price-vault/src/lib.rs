@@ -198,6 +198,10 @@ pub enum Error {
     AuthorizationNotFound = 47,
     /// Revoking this entry would empty the policy, which means "unrestricted".
     LastAuthorization = 48,
+    /// The category has been deprecated by the admin (CT-07).
+    CategoryDeprecated = 49,
+    /// The submission has not expired yet (CT-04).
+    SubmissionNotExpired = 50,
     /// The country has reached its submission cap for the current window.
     CountryCapExceeded = 49,
 }
@@ -660,6 +664,10 @@ pub enum DataKey {
     CategoryMaxPrice(Symbol),
     /// Submitter authorizations.
     Authorizations,
+    /// Category deprecation policy (CT-07).
+    CategoryDeprecatedState(Symbol),
+    /// Cumulative cleanup progress for a submitter index (CT-10).
+    CleanupProgress(Address),
     /// Country-level submission cap per ledger window.
     CountrySubmissionCap(Symbol),
     /// Submission count and window start for a country.
@@ -702,6 +710,7 @@ impl PriceSubmission {
     }
 }
 
+/// Expiry view for a stored submission at a query timestamp (CT-04).
 /// Expiry view for a stored submission at a query timestamp.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -795,6 +804,18 @@ pub struct IndexConsistencyReport {
     pub consistent: bool,
     pub next_cursor: u32,
     pub has_more: bool,
+}
+
+/// Cumulative progress of repeated cleanup calls for one submitter (CT-10).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CleanupProgress {
+    pub total_entries: u32,
+    pub scanned_count: u32,
+    pub removed_count: u32,
+    pub remaining_count: u32,
+    pub next_cursor: u32,
+    pub completed: bool,
 }
 
 // ── Events ───────────────────────────────────────────────────────────────────
@@ -916,6 +937,30 @@ pub struct CategoryPolicyUpdated {
     pub enabled: bool,
 }
 
+/// Emitted when a stored submission is observed past its expiry (CT-04).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubmissionExpired {
+    #[topic]
+    pub country_iso: Symbol,
+    #[topic]
+    pub category: Symbol,
+    pub submitter: Address,
+    pub timestamp: u64,
+    pub valid_until: u64,
+}
+
+/// Emitted when an admin deprecates or restores a category (CT-07).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CategoryDeprecationUpdated {
+    #[topic]
+    pub actor: Address,
+    #[topic]
+    pub category: Symbol,
+    pub deprecated: bool,
+}
+
 /// Emitted when a submitter is allowed or denied.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1014,6 +1059,9 @@ impl PriceVault {
         // 4. Admin policy. Absent entries mean "no restriction".
         if !Self::is_category_enabled(env.clone(), category.clone()) {
             return Err(Error::CategoryDisabled);
+        }
+        if Self::is_category_deprecated(env.clone(), category.clone()) {
+            return Err(Error::CategoryDeprecated);
         }
         if !Self::is_submitter_allowed(env.clone(), submitter.clone()) {
             return Err(Error::SubmitterNotAllowed);
@@ -1419,6 +1467,9 @@ impl PriceVault {
     }
 
     /// Expiry view for a submission at `query_ts`, or `None` if absent.
+    ///
+    /// When the submission is expired, a [`SubmissionExpired`] event is also
+    /// emitted (CT-04).
     pub fn get_expiry_status(
         env: Env,
         country_iso: Symbol,
@@ -1426,11 +1477,53 @@ impl PriceVault {
         valid_from: u64,
         query_ts: u64,
     ) -> Option<ExpiryStatus> {
+        let submission = Self::get(env.clone(), country_iso.clone(), category.clone(), valid_from)?;
+        let is_expired = query_ts >= submission.valid_until;
+        if is_expired {
+            SubmissionExpired {
+                country_iso,
+                category,
+                submitter: submission.submitter.clone(),
+                timestamp: valid_from,
+                valid_until: submission.valid_until,
+            }
+            .publish(&env);
+        }
         let submission = Self::get(env, country_iso, category, valid_from)?;
         Some(ExpiryStatus {
             status: submission.status,
             valid_until: submission.valid_until,
             is_fresh: submission.is_valid_at(query_ts),
+            is_expired,
+        })
+    }
+
+    /// Emit [`SubmissionExpired`] for a stored submission that is past expiry.
+    pub fn expire_submission(
+        env: Env,
+        country_iso: Symbol,
+        category: Symbol,
+        valid_from: u64,
+    ) -> Result<(), Error> {
+        let submission = Self::get(
+            env.clone(),
+            country_iso.clone(),
+            category.clone(),
+            valid_from,
+        )
+        .ok_or(Error::NotFound)?;
+        if env.ledger().timestamp() < submission.valid_until {
+            return Err(Error::SubmissionNotExpired);
+        }
+        SubmissionExpired {
+            country_iso,
+            category,
+            submitter: submission.submitter,
+            timestamp: valid_from,
+            valid_until: submission.valid_until,
+        }
+        .publish(&env);
+        Ok(())
             is_expired: query_ts >= submission.valid_until,
         })
     }
@@ -1497,6 +1590,50 @@ impl PriceVault {
         let mut page = Vec::new(&env);
         for i in start..end {
             if let Some(ts) = timestamps.get(i) {
+                page.push_back(ts);
+            }
+        }
+        Ok(HistoryPage {
+            submissions: Self::collect_submissions(&env, &country_iso, &category, &page),
+            next_cursor: HistoryCursor::new(end),
+            has_more: end < total,
+        })
+    }
+
+    /// Bounded cursor page over a timestamp range (CT-01).
+    ///
+    /// # Errors
+    /// * [`Error::InvalidRange`] — `from_ts > to_ts`.
+    /// * [`Error::InvalidPageSize`] — `limit` is zero or too large.
+    /// * [`Error::UnsupportedCursorVersion`] — unknown cursor version.
+    pub fn get_history_range_page(
+        env: Env,
+        country_iso: Symbol,
+        category: Symbol,
+        from_ts: u64,
+        to_ts: u64,
+        cursor: HistoryCursor,
+        limit: u32,
+    ) -> Result<HistoryPage, Error> {
+        if from_ts > to_ts {
+            return Err(Error::InvalidRange);
+        }
+        if limit == 0 || limit > MAX_HISTORY_PAGE_SIZE {
+            return Err(Error::InvalidPageSize);
+        }
+        let cursor = cursor.validate()?;
+        let mut filtered = Vec::new(&env);
+        for ts in Self::load_index(&env, &country_iso, &category).iter() {
+            if ts >= from_ts && ts <= to_ts {
+                filtered.push_back(ts);
+            }
+        }
+        let total = filtered.len();
+        let start = core::cmp::min(cursor, total);
+        let end = core::cmp::min(start.saturating_add(limit), total);
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            if let Some(ts) = filtered.get(i) {
                 page.push_back(ts);
             }
         }
@@ -1621,11 +1758,39 @@ impl PriceVault {
         // Entries before the cursor are never removed, so the next page starts
         // where this one ended minus what was dropped.
         let next_cursor = end.saturating_sub(removed_count);
+        let has_more = next_cursor < kept.len();
+        // CT-10: record cumulative progress so repeated calls can be followed.
+        let progress_key = DataKey::CleanupProgress(submitter.clone());
+        let previous: Option<CleanupProgress> =
+            env.storage().persistent().get(&progress_key);
+        let scanned_count = end.saturating_sub(start);
+        let progress = CleanupProgress {
+            total_entries: total,
+            scanned_count: previous
+                .as_ref()
+                .map(|p| p.scanned_count.saturating_add(scanned_count))
+                .unwrap_or(scanned_count),
+            removed_count: previous
+                .as_ref()
+                .map(|p| p.removed_count.saturating_add(removed_count))
+                .unwrap_or(removed_count),
+            remaining_count: kept.len(),
+            next_cursor,
+            completed: !has_more,
+        };
+        env.storage().persistent().set(&progress_key, &progress);
         Ok(CleanupReport {
             removed_count,
             next_cursor,
-            has_more: next_cursor < kept.len(),
+            has_more,
         })
+    }
+
+    /// Last recorded cleanup progress for `submitter`, if any (CT-10).
+    pub fn get_cleanup_progress(env: Env, submitter: Address) -> Option<CleanupProgress> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::CleanupProgress(submitter))
     }
 
     /// Read-only bounded consistency check for a country/category index page.
@@ -1762,6 +1927,56 @@ impl PriceVault {
             .instance()
             .get(&DataKey::CategoryPolicy(category))
             .unwrap_or(true)
+    }
+
+    /// # Deprecate or restore a category (CT-07)
+    ///
+    /// Admin-only. A deprecated category refuses new submissions with
+    /// [`Error::CategoryDeprecated`] while all prior records stay readable and
+    /// unchanged.
+    ///
+    /// # Errors
+    /// * [`Error::Unauthorized`] — `actor` is not the configured admin.
+    /// * [`Error::InvalidCategory`] — not a registry identifier.
+    pub fn set_category_deprecated(
+        env: Env,
+        actor: Address,
+        category: Symbol,
+        deprecated: bool,
+    ) -> Result<(), Error> {
+        require_admin(&env, &actor)?;
+        if !registry::is_supported_category(&env, &category) {
+            return Err(Error::InvalidCategory);
+        }
+        env.storage().instance().set(
+            &DataKey::CategoryDeprecatedState(category.clone()),
+            &deprecated,
+        );
+        CategoryDeprecationUpdated {
+            actor,
+            category,
+            deprecated,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Alias for [`Self::set_category_deprecated`] (CT-07).
+    pub fn deprecate_category(
+        env: Env,
+        admin: Address,
+        category: Symbol,
+        deprecated: bool,
+    ) -> Result<(), Error> {
+        Self::set_category_deprecated(env, admin, category, deprecated)
+    }
+
+    /// Whether `category` is deprecated. No entry means not deprecated.
+    pub fn is_category_deprecated(env: Env, category: Symbol) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::CategoryDeprecatedState(category))
+            .unwrap_or(false)
     }
 
     /// # Allow or deny a submitter
