@@ -82,6 +82,12 @@ pub const DEFAULT_VALIDITY_WINDOW_SECS: u64 = 86_400;
 /// The schema version this build of `PriceVault` understands.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Default version of a category's metadata.
+pub const CATEGORY_VERSION: u32 = 1;
+
+/// Length of a country submission-cap window, in seconds.
+pub const COUNTRY_CAP_WINDOW_SECS: u64 = 86_400;
+
 /// Largest price value accepted by [`SUBMIT_SCHEMA`] (fixed-point units).
 ///
 /// The ceiling bounds how far one rogue submission can skew an index median.
@@ -192,6 +198,8 @@ pub enum Error {
     AuthorizationNotFound = 47,
     /// Revoking this entry would empty the policy, which means "unrestricted".
     LastAuthorization = 48,
+    /// The country has reached its submission cap for the current window.
+    CountryCapExceeded = 49,
 }
 
 /// Which categories one submitter is allowed to write.
@@ -652,6 +660,12 @@ pub enum DataKey {
     CategoryMaxPrice(Symbol),
     /// Submitter authorizations.
     Authorizations,
+    /// Country-level submission cap per ledger window.
+    CountrySubmissionCap(Symbol),
+    /// Submission count and window start for a country.
+    CountryWindowCount(Symbol),
+    /// Category metadata version.
+    CategoryVersion(Symbol),
 }
 
 // ── Domain types ─────────────────────────────────────────────────────────────
@@ -676,6 +690,8 @@ pub struct PriceSubmission {
     pub timestamp: u64,
     /// Current lifecycle state. `Pending` at creation.
     pub status: SubmissionStatus,
+    /// Category metadata version at submission time.
+    pub category_version: u32,
 }
 
 impl PriceSubmission {
@@ -684,6 +700,34 @@ impl PriceSubmission {
     pub fn is_valid_at(&self, query_ts: u64) -> bool {
         query_ts >= self.valid_from && query_ts < self.valid_until
     }
+}
+
+/// Expiry view for a stored submission at a query timestamp.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExpiryStatus {
+    pub status: SubmissionStatus,
+    pub valid_until: u64,
+    pub is_fresh: bool,
+    pub is_expired: bool,
+}
+
+/// One item in a batch status update.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StatusUpdate {
+    pub country_iso: Symbol,
+    pub category: Symbol,
+    pub timestamp: u64,
+    pub new_status: SubmissionStatus,
+}
+
+/// Submission count for a country within a rolling ledger window.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CountryWindow {
+    pub window_start: u64,
+    pub count: u32,
 }
 
 /// One entry in a submitter's append-only index.
@@ -980,6 +1024,30 @@ impl PriceVault {
             }
         }
 
+        // Country-level submission cap check, before any storage write.
+        let cap_key = DataKey::CountrySubmissionCap(country_iso.clone());
+        let country_cap: Option<u32> = env.storage().instance().get(&cap_key);
+        let now = env.ledger().timestamp();
+        let window_key = DataKey::CountryWindowCount(country_iso.clone());
+        if let Some(cap) = country_cap {
+            let current = env
+                .storage()
+                .persistent()
+                .get::<DataKey, CountryWindow>(&window_key)
+                .unwrap_or(CountryWindow {
+                    window_start: now,
+                    count: 0,
+                });
+            let count = if now >= current.window_start.saturating_add(COUNTRY_CAP_WINDOW_SECS) {
+                0
+            } else {
+                current.count
+            };
+            if count >= cap {
+                return Err(Error::CountryCapExceeded);
+            }
+        }
+
         // Auth comes after every pure check.
         submitter.require_auth();
 
@@ -988,6 +1056,7 @@ impl PriceVault {
             return Err(Error::DuplicateSubmission);
         }
 
+        let category_version = Self::get_category_version(env.clone(), category.clone());
         env.storage().persistent().set(
             &key,
             &PriceSubmission {
@@ -999,6 +1068,7 @@ impl PriceVault {
                 valid_until,
                 timestamp: valid_from,
                 status: SubmissionStatus::Pending,
+                category_version,
             },
         );
 
@@ -1025,6 +1095,30 @@ impl PriceVault {
             timestamp: valid_from,
         });
         env.storage().persistent().set(&sub_key, &sub_index);
+
+        if country_cap.is_some() {
+            let current = env
+                .storage()
+                .persistent()
+                .get::<DataKey, CountryWindow>(&window_key)
+                .unwrap_or(CountryWindow {
+                    window_start: now,
+                    count: 0,
+                });
+            let (window_start, count) =
+                if now >= current.window_start.saturating_add(COUNTRY_CAP_WINDOW_SECS) {
+                    (now, 0)
+                } else {
+                    (current.window_start, current.count)
+                };
+            env.storage().persistent().set(
+                &window_key,
+                &CountryWindow {
+                    window_start,
+                    count: count.saturating_add(1),
+                },
+            );
+        }
 
         PriceSubmitted {
             country_iso,
@@ -1107,6 +1201,60 @@ impl PriceVault {
             new_status,
             reason,
         )
+    }
+
+    /// # Apply a batch of status transitions atomically
+    ///
+    /// Every item is validated before any record is written. If any item is
+    /// missing or has an invalid transition, the whole batch is refused and
+    /// no status changes.
+    pub fn set_status_batch(
+        env: Env,
+        verifier: Address,
+        updates: Vec<StatusUpdate>,
+    ) -> Result<(), Error> {
+        verifier.require_auth();
+
+        let mut keys: Vec<DataKey> = Vec::new(&env);
+        let mut submissions: Vec<PriceSubmission> = Vec::new(&env);
+        for i in 0..updates.len() {
+            let update = updates.get(i).unwrap();
+            let key = DataKey::Price(
+                update.country_iso.clone(),
+                update.category.clone(),
+                update.timestamp,
+            );
+            let submission: PriceSubmission = env
+                .storage()
+                .persistent()
+                .get(&key)
+                .ok_or(Error::NotFound)?;
+            if !submission.status.can_transition_to(update.new_status) {
+                return Err(Error::InvalidTransition);
+            }
+            keys.push_back(key);
+            submissions.push_back(submission);
+        }
+
+        for i in 0..updates.len() {
+            let update = updates.get(i).unwrap();
+            let key = keys.get(i).unwrap();
+            let mut submission = submissions.get(i).unwrap();
+            let prior_status = submission.status;
+            submission.status = update.new_status;
+            env.storage().persistent().set(&key, &submission);
+            StatusChanged {
+                country_iso: update.country_iso,
+                category: update.category,
+                timestamp: update.timestamp,
+                actor: verifier.clone(),
+                prior_status,
+                new_status: update.new_status,
+                reason: status_reason::UNSPECIFIED,
+            }
+            .publish(&env);
+        }
+        Ok(())
     }
 
     /// # Correct a submission's validity metadata (#1078)
@@ -1268,6 +1416,28 @@ impl PriceVault {
         timestamp: u64,
     ) -> Option<SubmissionStatus> {
         Self::get(env, country_iso, category, timestamp).map(|s| s.status)
+    }
+
+    /// Expiry view for a submission at `query_ts`, or `None` if absent.
+    pub fn get_expiry_status(
+        env: Env,
+        country_iso: Symbol,
+        category: Symbol,
+        valid_from: u64,
+        query_ts: u64,
+    ) -> Option<ExpiryStatus> {
+        let submission = Self::get(env, country_iso, category, valid_from)?;
+        Some(ExpiryStatus {
+            status: submission.status,
+            valid_until: submission.valid_until,
+            is_fresh: submission.is_valid_at(query_ts),
+            is_expired: query_ts >= submission.valid_until,
+        })
+    }
+
+    /// The PriceVault schema version.
+    pub fn schema_version(_env: Env) -> u32 {
+        SCHEMA_VERSION
     }
 
     /// All submissions for `(country_iso, category)`, in insertion order.
@@ -1750,6 +1920,57 @@ impl PriceVault {
             .instance()
             .get(&DataKey::CategoryMaxPrice(category))
             .unwrap_or(MAX_PRICE)
+    }
+
+    /// Set or clear the country-level submission cap per ledger window.
+    pub fn set_country_submission_cap(
+        env: Env,
+        admin: Address,
+        country_iso: Symbol,
+        cap: Option<u32>,
+    ) -> Result<(), Error> {
+        require_admin(&env, &admin)?;
+        if !registry::is_supported_country(&env, &country_iso) {
+            return Err(Error::InvalidCountry);
+        }
+        let key = DataKey::CountrySubmissionCap(country_iso);
+        match cap {
+            Some(limit) => env.storage().instance().set(&key, &limit),
+            None => env.storage().instance().remove(&key),
+        }
+        Ok(())
+    }
+
+    /// The configured country submission cap, or `None` when uncapped.
+    pub fn get_country_submission_cap(env: Env, country_iso: Symbol) -> Option<u32> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CountrySubmissionCap(country_iso))
+    }
+
+    /// Set the metadata version for a category.
+    pub fn set_category_version(
+        env: Env,
+        admin: Address,
+        category: Symbol,
+        version: u32,
+    ) -> Result<(), Error> {
+        require_admin(&env, &admin)?;
+        if !registry::is_supported_category(&env, &category) {
+            return Err(Error::InvalidCategory);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::CategoryVersion(category), &version);
+        Ok(())
+    }
+
+    /// The current metadata version for a category.
+    pub fn get_category_version(env: Env, category: Symbol) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::CategoryVersion(category))
+            .unwrap_or(CATEGORY_VERSION)
     }
 
     /// # Restrict which submitters may write which categories
