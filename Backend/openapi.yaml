@@ -143,6 +143,9 @@ paths:
         - $ref: "#/components/parameters/address"
         - $ref: "#/components/parameters/limit"
         - $ref: "#/components/parameters/offset"
+        - { name: kind, in: query, required: false, schema: { type: string, enum: [submission, vote] } }
+        - { name: from, in: query, required: false, schema: { type: string, format: date-time }, description: Inclusive lower bound. }
+        - { name: to, in: query, required: false, schema: { type: string, format: date-time }, description: Inclusive upper bound. }
       responses:
         "200":
           description: Paginated activity timeline containing submissions and verification votes
@@ -162,6 +165,8 @@ components:
       schema:
         type: string
       description: Stellar account address (G…).
+    # Paginated routes reject, with 400: limit below 1, non-integer or above 100
+    # (LIMIT_EXCEEDED), and negative or non-integer offset.
     limit:
       name: limit
       in: query

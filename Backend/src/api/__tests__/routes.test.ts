@@ -1195,3 +1195,42 @@ describe("cache-control policy for personalized responses (#1056)", () => {
     expect(res.headers["cache-control"] ?? "").not.toMatch(/private|no-store/);
   });
 });
+
+describe("error responses follow the ApiErrorResponse schema", () => {
+  const { isApiErrorResponse } = require("../contracts");
+
+  it.each([
+    ["/api/v1/does-not-exist", 404],
+    ["/api/v1/follows/not-an-address/followers", 400],
+    ["/api/v1/posts?limit=0", 400],
+  ])("%s", async (path, status) => {
+    const res = await request(createApp(makeMockDb())).get(path);
+    expect(res.status).toBe(status);
+    expect(isApiErrorResponse(res.body)).toBe(true);
+  });
+
+  it("covers malformed JSON bodies", async () => {
+    const res = await request(createApp(makeMockDb()))
+      .post("/api/v1/search/posts")
+      .set("Content-Type", "application/json")
+      .send("{bad");
+    expect(res.status).toBe(400);
+    expect(isApiErrorResponse(res.body)).toBe(true);
+  });
+});
+
+describe("OpenAPI drift check", () => {
+  const { readFileSync } = require("node:fs");
+  const { join } = require("node:path");
+  const { findDrift } = require("../../../scripts/generate-openapi.js");
+
+  it("passes for the committed spec", () => {
+    const spec = readFileSync(join(__dirname, "../../../openapi.yaml"), "utf8");
+    const source = readFileSync(join(__dirname, "../index.ts"), "utf8");
+    expect(findDrift(spec, source)).toEqual([]);
+  });
+
+  it("reports a documented route that is not mounted", () => {
+    expect(findDrift("paths:\n  /ghost/{id}:\n", 'apiRouter.use("/posts", r)')).toEqual(["ghost"]);
+  });
+});
