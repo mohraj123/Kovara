@@ -305,3 +305,22 @@ describe("PostgresDatabase.withTransaction (BE-53)", () => {
     expect(client.release).toHaveBeenCalledWith(true);
   });
 });
+
+describe("EventStore cursor checkpoint", () => {
+  const { EventStore, STREAM_CURSOR_KEY } = require("../event-store");
+
+  it("upserts the cursor and reads it back after a restart", async () => {
+    const saved = new Map<string, string>();
+    const query = jest.fn(async (sql: string, params: string[]) => {
+      if (sql.includes("INSERT INTO stream_state")) saved.set(params[0], params[1]);
+      const value = saved.get(params[0]);
+      return { rowCount: value ? 1 : 0, rows: value ? [{ value }] : [] };
+    });
+
+    await new EventStore({ query }).saveCursor("100-1");
+    await new EventStore({ query }).saveCursor("");
+
+    expect(await new EventStore({ query }).loadCursor()).toBe("100-1");
+    expect(saved.get(STREAM_CURSOR_KEY)).toBe("100-1");
+  });
+});

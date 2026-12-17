@@ -275,6 +275,40 @@ const MAX_REPEATED_CURSOR = 3;
  */
 const DEFAULT_DEDUP_CACHE_SIZE = 10_000;
 
+/** Hard ceiling on the in-memory set, whatever `dedupCacheSize` asks for. */
+export const MAX_DEDUP_CACHE_SIZE = 100_000;
+
+/**
+ * Insertion-ordered set that evicts its oldest entry once full. This is only a
+ * first-pass filter: the events table remains the authoritative deduplication.
+ */
+export class BoundedDedupSet {
+  private readonly ids = new Set<string>();
+  readonly capacity: number;
+
+  constructor(requested: number = DEFAULT_DEDUP_CACHE_SIZE) {
+    const size = Math.floor(requested);
+    this.capacity = size >= 1 ? Math.min(size, MAX_DEDUP_CACHE_SIZE) : DEFAULT_DEDUP_CACHE_SIZE;
+  }
+
+  get size(): number {
+    return this.ids.size;
+  }
+
+  has(id: string): boolean {
+    return this.ids.has(id);
+  }
+
+  add(id: string): void {
+    if (this.ids.has(id)) return;
+    this.ids.add(id);
+    if (this.ids.size > this.capacity) {
+      const oldest = this.ids.values().next().value;
+      if (oldest !== undefined) this.ids.delete(oldest);
+    }
+  }
+}
+
 const RPC_FETCH_TIMEOUT_MS = parseInt(process.env["RPC_FETCH_TIMEOUT_MS"] ?? "", 10) || 15_000;
 
 /**
@@ -378,7 +412,9 @@ async function fetchEvents(
     id: 1,
     method: "getEvents",
     params: {
-      startLedger,
+      // getEvents takes either a cursor or a start ledger, never both; after a
+      // restart the persisted cursor alone decides where to resume.
+      ...(cursor ? {} : { startLedger }),
       filters: [
         {
           type: "contract",
@@ -502,22 +538,9 @@ async function runStream(
     );
   }
 
-  // BE-24: Ring-buffer deduplication set.  We track event.id (the stable
-  // Soroban event identifier) rather than txHash so that two distinct events
-  // within the same transaction are not incorrectly merged.
-  const seenEventIds = new Set<string>();
-  // Insertion-order queue used to evict the oldest entry when the cache is full.
-  const seenEventIdsQueue: string[] = [];
-
-  function markSeen(eventId: string): void {
-    if (seenEventIds.has(eventId)) return;
-    seenEventIds.add(eventId);
-    seenEventIdsQueue.push(eventId);
-    if (seenEventIdsQueue.length > maxCacheSize) {
-      const oldest = seenEventIdsQueue.shift();
-      if (oldest !== undefined) seenEventIds.delete(oldest);
-    }
-  }
+  // BE-24: keyed by event.id rather than txHash so that two distinct events
+  // within the same transaction are not merged.
+  const seenEventIds = new BoundedDedupSet(config.dedupCacheSize);
 
   console.log(`[stream] Starting from ledger ${startLedger}, contract=${config.contractId}`);
 
@@ -683,7 +706,7 @@ async function runStream(
           break;
         }
 
-        markSeen(normalizedEvent.id);
+        seenEventIds.add(normalizedEvent.id);
         cursor = normalizedEvent.pagingToken;
 
         // BA-033: Persist the cursor only after the event was processed

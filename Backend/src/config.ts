@@ -287,6 +287,17 @@ export const DEFAULT_DB_POOL_IDLE_TIMEOUT_MS = 30_000;
 /** Default per-query statement timeout in ms. */
 export const DEFAULT_DB_STATEMENT_TIMEOUT_MS = 30_000;
 
+/** Options handed to `new Pool`, kept separate so the wiring is testable. */
+export function toPgPoolOptions(connectionString: string, pool: DatabasePoolConfig) {
+  return {
+    connectionString,
+    max: pool.max,
+    connectionTimeoutMillis: pool.connectionTimeoutMillis,
+    idleTimeoutMillis: pool.idleTimeoutMillis,
+    statement_timeout: pool.statementTimeoutMillis,
+  };
+}
+
 /**
  * Parse a positive integer env var with a default and range validation.
  * Empty/undefined → default. Non-integer, out-of-range, or NaN → ConfigError.
