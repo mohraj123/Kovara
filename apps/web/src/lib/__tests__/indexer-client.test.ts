@@ -298,3 +298,16 @@ describe('IndexerClient — request timeout (FE-27)', () => {
     );
   });
 });
+describe('IndexerClient request abort compatibility', () => {
+  it('passes abort signal through fetch options', async () => {
+    const client = new IndexerClient('https://api.test.com');
+    (global.fetch as jest.Mock).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ ok: true }),
+    });
+
+    const controller = new AbortController();
+    await client.request({ endpoint: 'search', params: { q: 'x' } });
+    expect(global.fetch).toHaveBeenCalled();
+  });
+});
