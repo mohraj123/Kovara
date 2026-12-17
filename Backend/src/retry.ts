@@ -341,6 +341,8 @@ export interface RetryOptions {
    * claim an error is retryable, this function will retry it.
    */
   isRetryable?: (error: unknown) => boolean;
+  /** Event being processed, included in outcome logs. */
+  eventId?: string;
   /** Label identifying the operation, included in every log line. */
   operationLabel?: string;
   /** Structured log sink. Defaults to the process logger. */
@@ -413,6 +415,33 @@ export function computeBackoffMs(
  *
  * @throws the last error when attempts are exhausted or the failure is permanent.
  */
+export type RetryOutcome = "recovered" | "exhausted" | "permanent";
+
+/** Distinct labels tracked, so a hostile event type cannot grow memory. */
+const MAX_TRACKED_LABELS = 100;
+const retryOutcomes = new Map<string, Record<RetryOutcome, number>>();
+
+/** Counts of retry outcomes per operation label. */
+export function getRetryOutcomes(): Record<string, Record<RetryOutcome, number>> {
+  return Object.fromEntries([...retryOutcomes].map(([label, counts]) => [label, { ...counts }]));
+}
+
+/** Records identifiers and counts only; never the error or payload. */
+function recordOutcome(
+  log: RetryLogger,
+  operation: string,
+  outcome: RetryOutcome,
+  attempts: number,
+  eventId: string | undefined
+): void {
+  const label =
+    retryOutcomes.has(operation) || retryOutcomes.size < MAX_TRACKED_LABELS ? operation : "other";
+  const counts = retryOutcomes.get(label) ?? { recovered: 0, exhausted: 0, permanent: 0 };
+  counts[outcome] += 1;
+  retryOutcomes.set(label, counts);
+  log.warn("retry_outcome", { operation, outcome, attempts, ...(eventId ? { eventId } : {}) });
+}
+
 export async function withRetry<T>(fn: () => Promise<T>, opts: RetryOptions = {}): Promise<T> {
   const {
     maxAttempts = DEFAULT_MAX_ATTEMPTS,
@@ -422,6 +451,7 @@ export async function withRetry<T>(fn: () => Promise<T>, opts: RetryOptions = {}
     jitter = true,
     isRetryable,
     operationLabel = "operation",
+    eventId,
     log = console,
     signal,
     sleep: sleepFn = sleep,
@@ -439,7 +469,9 @@ export async function withRetry<T>(fn: () => Promise<T>, opts: RetryOptions = {}
     }
 
     try {
-      return await fn();
+      const value = await fn();
+      if (attempt > 1) recordOutcome(log, operationLabel, "recovered", attempt, eventId);
+      return value;
     } catch (err) {
       lastError = err;
 
@@ -457,6 +489,7 @@ export async function withRetry<T>(fn: () => Promise<T>, opts: RetryOptions = {}
           classification: classifyFailure(err),
           err,
         });
+        recordOutcome(log, operationLabel, "permanent", attempt, eventId);
         throw err;
       }
 
@@ -496,5 +529,6 @@ export async function withRetry<T>(fn: () => Promise<T>, opts: RetryOptions = {}
     classification: classifyFailure(lastError),
     err: lastError,
   });
+  recordOutcome(log, operationLabel, "exhausted", attempts, eventId);
   throw lastError;
 }

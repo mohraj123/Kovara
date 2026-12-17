@@ -9,6 +9,13 @@ The four Kovara Soroban contracts, as a reproducible Rust Cargo workspace:
 | FlowRewards  | `kovara-flow-rewards`  | Releases XLM / Stellar USDC to verified submitters and verifiers           |
 | KovaraIndex  | `kovara-index`         | Aggregates verified prices into the daily `KVI` per country                |
 
+## Bounded-call resource regression gate (CT-41)
+
+Run `make test-resource-cost` in `Contract/`. The dedicated CI job enforces
+CPU and memory ceilings for bounded PriceVault calls. See
+[resource budgets](RESOURCE_BUDGETS.md) for fixtures, measured baselines,
+numeric ceilings and the budget-update policy.
+
 ## Contract release compatibility checklist (CT-50)
 
 Use this checklist for every contract release candidate. A release is ready only when every item is checked.

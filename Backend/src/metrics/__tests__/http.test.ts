@@ -1,6 +1,15 @@
 import { EventEmitter } from "events";
 import type { NextFunction, Request, Response } from "express";
-import { createMetricsMiddleware, HTTP_METRIC_DEFINITIONS, normalizeRoute } from "../http";
+import {
+  createMetricsMiddleware,
+  HTTP_METRIC_DEFINITIONS,
+  normalizeMethod,
+  normalizeRoute,
+  normalizeStatus,
+  OTHER_METHOD,
+  UNMATCHED_ROUTE,
+  UNKNOWN_STATUS,
+} from "../http";
 import { MetricsRegistry } from "../registry";
 
 describe("normalizeRoute", () => {
@@ -14,25 +23,37 @@ describe("normalizeRoute", () => {
     ).toBe("/api/v1/profiles/:address");
   });
 
-  it("collapses a Stellar address to :id when no route matched", () => {
-    const path = "/api/v1/profiles/GAZJ2EQV2ES6R5BLUNXMNFR5VN3HQF4KXJ2GM5Q7GQHT5XBC2CRX3GK3";
-    expect(normalizeRoute({ route: undefined, baseUrl: "", path })).toBe("/api/v1/profiles/:id");
+  it("maps arbitrary unmatched URLs to one fixed label", () => {
+    const paths = [
+      "/",
+      "/api/v1/profiles/GAZJ2EQV2ES6R5BLUNXMNFR5VN3HQF4KXJ2GM5Q7GQHT5XBC2CRX3GK3",
+      "/api/v1/posts/12345",
+      "/a/b/c/d/e/f",
+      "/random-token-1",
+      "/random-token-2",
+      "/deep/arbitrary/path/with/many/unique/segments/12345",
+    ];
+    for (const path of paths) {
+      expect(normalizeRoute({ route: undefined, baseUrl: "", path })).toBe(UNMATCHED_ROUTE);
+    }
+  });
+});
+
+describe("label bounds", () => {
+  it("keeps standard HTTP methods and groups unknown methods", () => {
+    expect(normalizeMethod("get")).toBe("GET");
+    expect(normalizeMethod("POST")).toBe("POST");
+    expect(normalizeMethod(undefined)).toBe("GET");
+    expect(normalizeMethod("PROPFIND")).toBe(OTHER_METHOD);
+    expect(normalizeMethod("X-RANDOM-METHOD")).toBe(OTHER_METHOD);
   });
 
-  it("collapses numeric segments", () => {
-    expect(normalizeRoute({ route: undefined, baseUrl: "", path: "/api/v1/posts/12345" })).toBe(
-      "/api/v1/posts/:id"
-    );
-  });
-
-  it("collapses the tail past the concrete-segment budget", () => {
-    expect(normalizeRoute({ route: undefined, baseUrl: "", path: "/a/b/c/d/e/f" })).toBe(
-      "/a/b/c/d/*"
-    );
-  });
-
-  it("returns / for an empty path", () => {
-    expect(normalizeRoute({ route: undefined, baseUrl: "", path: "/" })).toBe("/");
+  it("keeps valid status codes and clamps invalid values", () => {
+    expect(normalizeStatus(200)).toBe("200");
+    expect(normalizeStatus(404)).toBe("404");
+    expect(normalizeStatus(99)).toBe(UNKNOWN_STATUS);
+    expect(normalizeStatus(600)).toBe(UNKNOWN_STATUS);
+    expect(normalizeStatus(200.5)).toBe(UNKNOWN_STATUS);
   });
 });
 
@@ -119,6 +140,25 @@ describe("createMetricsMiddleware", () => {
     expect(registry.snapshot().counters.find((c) => c.name === "http_requests_total")?.value).toBe(
       1
     );
+  });
+
+  it("keeps label cardinality fixed across arbitrary unmatched URLs", () => {
+    const { registry, middleware } = make();
+    for (let i = 0; i < 50; i += 1) {
+      const { req, res } = fake(404, `/arbitrary/${i}/path/${Math.random().toString(36).slice(2)}`);
+      (req as unknown as { route: unknown }).route = undefined;
+      (req as unknown as { method: string }).method = i % 2 === 0 ? "GET" : "X-ARBITRARY";
+      middleware(req, res, jest.fn());
+      (res as unknown as EventEmitter).emit("finish");
+    }
+
+    const requests = registry
+      .snapshot()
+      .counters.filter((c) => c.name === "http_requests_total");
+    const routes = new Set(requests.map((c) => c.labels.route));
+    const methods = new Set(requests.map((c) => c.labels.method));
+    expect(routes).toEqual(new Set([UNMATCHED_ROUTE]));
+    expect(methods).toEqual(new Set(["GET", OTHER_METHOD]));
   });
 
   it("skips scrape and health paths so they do not inflate the numbers", () => {

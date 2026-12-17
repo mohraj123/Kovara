@@ -199,7 +199,7 @@ pub enum Error {
     /// Revoking this entry would empty the policy, which means "unrestricted".
     LastAuthorization = 48,
     /// The category has been deprecated by the admin (CT-07).
-    CategoryDeprecated = 49,
+    CategoryDeprecated = 51,
     /// The submission has not expired yet (CT-04).
     SubmissionNotExpired = 50,
     /// The country has reached its submission cap for the current window.
@@ -1489,7 +1489,6 @@ impl PriceVault {
             }
             .publish(&env);
         }
-        let submission = Self::get(env, country_iso, category, valid_from)?;
         Some(ExpiryStatus {
             status: submission.status,
             valid_until: submission.valid_until,
@@ -1524,8 +1523,6 @@ impl PriceVault {
         }
         .publish(&env);
         Ok(())
-            is_expired: query_ts >= submission.valid_until,
-        })
     }
 
     /// The PriceVault schema version.
@@ -1739,19 +1736,23 @@ impl PriceVault {
         let mut removed_count = 0u32;
         for i in 0..total {
             if let Some(entry) = entries.get(i) {
-                let live = Self::get(
-                    env.clone(),
-                    entry.country_iso.clone(),
-                    entry.category.clone(),
-                    entry.timestamp,
-                )
-                .map(|record| record.submitter == submitter)
-                .unwrap_or(false);
-                if i >= start && i < end && !live {
-                    removed_count = removed_count.saturating_add(1);
-                } else {
-                    kept.push_back(entry);
+                // Preserve entries outside the page without loading their
+                // records: those reads would make the ledger footprint unbounded.
+                if i >= start && i < end {
+                    let live = Self::get(
+                        env.clone(),
+                        entry.country_iso.clone(),
+                        entry.category.clone(),
+                        entry.timestamp,
+                    )
+                    .map(|record| record.submitter == submitter)
+                    .unwrap_or(false);
+                    if !live {
+                        removed_count = removed_count.saturating_add(1);
+                        continue;
+                    }
                 }
+                kept.push_back(entry);
             }
         }
         env.storage().persistent().set(&key, &kept);

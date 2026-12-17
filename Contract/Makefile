@@ -1,7 +1,7 @@
 SOROBAN_NETWORK ?= testnet
 EXPECTED_NETWORK ?= testnet
 
-.PHONY: check-network deploy-flow-rewards
+.PHONY: check-network deploy-flow-rewards test-resource-cost
 
 check-network:
 	@if [ "$(SOROBAN_NETWORK)" != "$(EXPECTED_NETWORK)" ]; then \
@@ -13,3 +13,7 @@ check-network:
 deploy-flow-rewards: check-network
 	cargo build -p kovara-flow-rewards --release --target wasm32-unknown-unknown
 	@echo "Deploy guarded for network $(SOROBAN_NETWORK)"
+
+# Locked SDK/host cost model; assertions fail the target on resource growth.
+test-resource-cost:
+	cargo test --locked -p kovara-price-vault --test history_cursor resource_cost -- --nocapture
