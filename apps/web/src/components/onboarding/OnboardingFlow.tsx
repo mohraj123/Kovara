@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useOnboardingWallet } from "@/hooks/useWallet";
+import { fundingStatus } from "@/lib/balance";
 import { StepIndicator } from "./StepIndicator";
 import { NotInstalledState } from "./NotInstalledState";
 import { NotConnectedState } from "./NotConnectedState";
@@ -12,8 +13,8 @@ export function OnboardingFlow() {
   const { state, wallet, connect, refresh } = useOnboardingWallet();
   const [skipFund, setSkipFund] = useState(false);
 
-  const funded = wallet.balance !== null && parseFloat(wallet.balance) > 0;
-  const showFund = state === "connected_no_profile" && !funded && !skipFund;
+  const funding = fundingStatus(wallet.balance);
+  const showFund = state === "connected_no_profile" && funding !== "funded" && !skipFund;
 
   function renderStep() {
     switch (state) {
@@ -27,6 +28,8 @@ export function OnboardingFlow() {
         return showFund ? (
           <FundWalletState
             address={wallet.address!}
+            status={funding as "zero" | "unavailable" | "malformed"}
+            onRetry={refresh}
             onFunded={() => {
               setSkipFund(true);
               refresh();

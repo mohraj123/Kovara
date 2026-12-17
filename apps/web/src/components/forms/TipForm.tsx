@@ -12,6 +12,8 @@
 
 import { useState } from "react";
 import { FLOW_REWARDS_CONTRACT_ID, STELLAR_NETWORK } from "../../../config";
+import { parseStroops } from "@/lib/amount";
+import { isValidStellarAddress } from "@/lib/validation/stellarAddress";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -43,7 +45,6 @@ interface FormErrors {
 // Validation helpers
 // ---------------------------------------------------------------------------
 
-const STELLAR_ADDRESS_RE = /^G[A-Z2-7]{55}$/;
 const MIN_TIP_XLM = 0.01;
 const MAX_TIP_XLM = 10_000;
 const MIN_TIP_USDC = 0.01;
@@ -55,7 +56,7 @@ function validateForm(state: FormState): FormErrors {
   // Recipient
   if (!state.recipient.trim()) {
     errors.recipient = "Recipient address is required.";
-  } else if (!STELLAR_ADDRESS_RE.test(state.recipient.trim())) {
+  } else if (!isValidStellarAddress(state.recipient.trim())) {
     errors.recipient =
       "Must be a valid Stellar public key starting with G (56 characters).";
   }
@@ -70,29 +71,16 @@ function validateForm(state: FormState): FormErrors {
   if (!raw) {
     errors.amount = "Amount is required.";
   } else {
-    const parsed = parseFloat(raw);
-    if (isNaN(parsed) || parsed <= 0) {
-      errors.amount = "Amount must be a positive number.";
-    } else if (!Number.isFinite(parsed)) {
-      errors.amount = "Amount is not a valid number.";
-    } else if (state.token === "XLM") {
-      if (parsed < MIN_TIP_XLM) {
-        errors.amount = `Minimum tip is ${MIN_TIP_XLM} XLM.`;
-      } else if (parsed > MAX_TIP_XLM) {
-        errors.amount = `Maximum tip is ${MAX_TIP_XLM.toLocaleString()} XLM.`;
-      }
-    } else if (state.token === "USDC") {
-      if (parsed < MIN_TIP_USDC) {
-        errors.amount = `Minimum tip is $${MIN_TIP_USDC} USDC.`;
-      } else if (parsed > MAX_TIP_USDC) {
-        errors.amount = `Maximum tip is $${MAX_TIP_USDC.toLocaleString()} USDC.`;
-      }
-    }
-
-    // Guard against more than 7 decimal places (Stellar precision)
-    const decimalPart = raw.split(".")[1];
-    if (decimalPart && decimalPart.length > 7) {
-      errors.amount = "Stellar supports a maximum of 7 decimal places.";
+    const stroops = parseStroops(raw);
+    const min = state.token === "USDC" ? MIN_TIP_USDC : MIN_TIP_XLM;
+    const max = state.token === "USDC" ? MAX_TIP_USDC : MAX_TIP_XLM;
+    const unit = state.token || "XLM";
+    if (stroops === null) {
+      errors.amount = "Enter a positive number with at most 7 decimal places.";
+    } else if (stroops < parseStroops(String(min))!) {
+      errors.amount = `Minimum tip is ${min} ${unit}.`;
+    } else if (stroops > parseStroops(String(max))!) {
+      errors.amount = `Maximum tip is ${max.toLocaleString()} ${unit}.`;
     }
   }
 
@@ -105,7 +93,7 @@ function validateForm(state: FormState): FormErrors {
 
 async function submitTipToContract(params: {
   recipient: string;
-  amount: number;
+  amountStroops: bigint;
   token: SupportedToken;
   contractId: string;
   network: string;
@@ -230,7 +218,7 @@ export default function TipForm({ defaultRecipient = "", onSuccess }: TipFormPro
     try {
       const result = await submitTipToContract({
         recipient: form.recipient.trim(),
-        amount: parseFloat(form.amount),
+        amountStroops: parseStroops(form.amount)!,
         token: form.token as SupportedToken,
         contractId: FLOW_REWARDS_CONTRACT_ID,
         network: STELLAR_NETWORK,

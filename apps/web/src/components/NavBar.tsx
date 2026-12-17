@@ -1,6 +1,8 @@
 "use client";
 
 import Link from "next/link";
+import { usePathname } from "next/navigation";
+import { useEffect, useRef, useState } from "react";
 import { useWallet } from "@/hooks/useWallet";
 
 /** Truncates a Stellar address to G…XXXX format */
@@ -11,6 +13,23 @@ function truncateAddress(address: string): string {
 export function NavBar() {
   const { address, connected, network, connect, disconnect, provider, availableProviders, setProvider } =
     useWallet();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const pathname = usePathname();
+
+  // Close after navigating, whatever triggered it.
+  useEffect(() => setMenuOpen(false), [pathname]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setMenuOpen(false);
+      menuButtonRef.current?.focus();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [menuOpen]);
 
   return (
     <header className="sticky top-0 z-50 w-full border-b border-[var(--border)] bg-[var(--background)]/80 backdrop-blur-sm">
@@ -53,6 +72,17 @@ export function NavBar() {
             </Link>
           </li>
         </ul>
+
+        <button
+          ref={menuButtonRef}
+          type="button"
+          className="rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm sm:hidden"
+          aria-expanded={menuOpen}
+          aria-controls="mobile-menu"
+          onClick={() => setMenuOpen((open) => !open)}
+        >
+          Menu
+        </button>
 
         {/* Right side */}
         <div className="flex items-center gap-3">
@@ -113,6 +143,35 @@ export function NavBar() {
           )}
         </div>
       </nav>
+
+      {menuOpen && (
+        <ul
+          id="mobile-menu"
+          aria-label="Primary"
+          className="flex flex-col border-t border-[var(--border)] px-4 py-2 sm:hidden"
+        >
+          {connected && (
+            <li>
+              <Link
+                href="/post/new"
+                onClick={() => setMenuOpen(false)}
+                className="block rounded-lg px-3 py-3 text-sm font-medium"
+              >
+                New Post
+              </Link>
+            </li>
+          )}
+          <li>
+            <Link
+              href="/explore"
+              onClick={() => setMenuOpen(false)}
+              className="block rounded-lg px-3 py-3 text-sm font-medium"
+            >
+              Explore
+            </Link>
+          </li>
+        </ul>
+      )}
     </header>
   );
 }

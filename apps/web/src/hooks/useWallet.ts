@@ -33,17 +33,19 @@ export interface WalletInfo {
 
 const HORIZON_TESTNET = "https://horizon-testnet.stellar.org";
 
-async function fetchXlmBalance(address: string): Promise<string> {
+/** Returns null when Horizon cannot be asked; an unknown account holds "0". */
+async function fetchXlmBalance(address: string): Promise<string | null> {
   try {
     const res = await fetch(`${HORIZON_TESTNET}/accounts/${address}`);
-    if (!res.ok) return "0";
+    if (res.status === 404) return "0";
+    if (!res.ok) return null;
     const data = await res.json();
     const native = (
       data.balances as { asset_type: string; balance: string }[]
     ).find((b) => b.asset_type === "native");
-    return native?.balance ?? "0";
+    return native?.balance ?? "";
   } catch {
-    return "0";
+    return null;
   }
 }
 

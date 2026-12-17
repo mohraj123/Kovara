@@ -1,4 +1,5 @@
 import type { WalletState } from "@/hooks/useWallet";
+import { fundingStatus } from "@/lib/balance";
 
 const STEPS = [
   { id: "install", label: "Install" },
@@ -25,7 +26,7 @@ export function StepIndicator({
   balance: string | null;
 }) {
   // If connected and funded, jump past fund step
-  const funded = balance !== null && parseFloat(balance) > 0;
+  const funded = fundingStatus(balance) === "funded";
   const current =
     state === "connected_no_profile" && funded ? 3 : stepIndex(state);
 
