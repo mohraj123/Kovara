@@ -154,6 +154,59 @@ fn role_totals_are_scoped_to_each_recipient() {
 }
 
 #[test]
+fn pauser_handoff_only_grants_pause_authority() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(FlowRewards, ());
+    let client = FlowRewardsClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let pauser = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let asset = Address::generate(&env);
+
+    client.set_admin(&admin);
+    client.fund_treasury(&admin, &asset, &100);
+    client.grant(&admin, &recipient, &asset, &ROLE_SUBMITTER, &50, &1);
+    client.propose_pauser(&admin, &pauser);
+
+    assert_eq!(client.pauser(), None);
+    assert_eq!(client.pending_pauser(), Some(pauser.clone()));
+    client.accept_pauser(&pauser);
+
+    assert_eq!(client.pauser(), Some(pauser.clone()));
+    assert_eq!(client.pending_pauser(), None);
+    client.pause_grants(&pauser);
+    assert!(client.grants_paused());
+
+    assert_eq!(
+        client.try_pause_grants(&admin),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        client.try_fund_treasury(&pauser, &asset, &1),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        client.try_grant(
+            &pauser,
+            &recipient,
+            &asset,
+            &ROLE_VERIFIER,
+            &10,
+            &2
+        ),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        client.try_revoke(&pauser, &1),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    client.unpause(&pauser);
+    assert!(!client.grants_paused());
+}
+
+#[test]
 fn grant_batch_tracks_each_role_independently() {
     let (env, client, admin, recipient, asset) = setup();
     let other = Address::generate(&env);

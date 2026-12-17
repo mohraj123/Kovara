@@ -192,6 +192,53 @@ emits the `admin/changed` event. A later proposal replaces an earlier pending
 one, and `admin()` / `pending_admin()` report the current and proposed
 addresses.
 
+## FlowRewards pause authority handoff
+
+The admin can nominate a separate pause authority with
+`propose_pauser(admin, new_pauser)`. Only the nominee can take the role by
+calling `accept_pauser(new_pauser)`. `pauser()` and `pending_pauser()` expose
+the active and pending addresses. A later nomination replaces the pending
+nominee.
+
+The active pauser can pause and resume grants through `pause_grants`,
+`resume_grants`, or their compatibility aliases. Once a pauser is configured,
+the admin cannot use those pause controls unless the admin is also the pauser.
+The pauser has no treasury, grant, revoke, or admin-management authority.
+Deployments without a configured pauser retain the existing admin-only pause
+behavior.
+
+## FlowRewards revocation reason codes
+
+`revoke_with_reason(admin, grant_id, reason_code)` performs a full revocation
+and records the reason alongside the reclaimed amount. The recognized reason
+codes are:
+
+| Code | Meaning |
+| --- | --- |
+| `REVOCATION_REASON_FRAUDULENT_GRANT` (1) | The grant was fraudulent |
+| `REVOCATION_REASON_POLICY_VIOLATION` (2) | The grant violated policy |
+| `REVOCATION_REASON_ADMINISTRATIVE_CORRECTION` (3) | An administrative correction |
+
+Unknown codes fail with `Error::InvalidRevocationReason` before storage is
+changed. `revocation_reasons(grant_id)` returns the recorded `(code, amount)`
+entries. The legacy `revoke(admin, grant_id)` entry point remains available and
+records code `REVOCATION_REASON_UNSPECIFIED` (0) for compatibility.
+
+## FlowRewards storage schema migration
+
+`SCHEMA_VERSION` is the current storage version. `schema_version()` reports
+the deployed version, while `expected_schema_version()` reports the version
+understood by this build. After configuring the admin, call `migrate(admin)`
+once when upgrading an existing deployment.
+
+Migration supports both unversioned record layouts: timestamped records are
+preserved, while older five-field records are upgraded with an unknown
+timestamp. `grant_timestamp(grant_id)` reports `None` for those migrated
+records rather than inventing a historical timestamp. A deployment already at
+the current version is left unchanged; a newer unsupported version is rejected.
+New storage keys are appended to the `DataKey` enum to preserve existing key
+discriminants.
+
 ## PriceVault storage layout
 
 `PriceVault` uses typed Soroban keys rather than concatenated strings:
@@ -965,16 +1012,18 @@ Use the `kovara-index` contract address reported by the command as the
 
 ## FlowRewards grant pause and resume
 
-The active rewards admin can pause all new grants with `pause_grants(admin)` and
-resume them with `resume_grants(admin)`. `grants_paused()` and `is_paused()` report
-the pause state. While paused, `grant` and `grant_batch` return `Error::GrantsPaused`
-before any treasury or aggregate-balance mutation. Pausing or resuming does not
-change treasury, granted, claimed, claimable, revoked, or archived totals.
+The configured pause authority can pause all new grants with
+`pause_grants(pauser)` and resume them with `resume_grants(pauser)`.
+`grants_paused()` and `is_paused()` report the pause state. While paused,
+`grant` and `grant_batch` return `Error::GrantsPaused` before any treasury or
+aggregate-balance mutation. Pausing or resuming does not change treasury,
+granted, claimed, claimable, revoked, or archived totals.
 
 `pause`, `resume`, and `unpause` are compatibility aliases for the grant controls.
-Pause and resume operations require the active configured admin; read APIs and
-existing claims/revocations continue to operate independently. If no admin is yet
-configured, the existing initial `set_admin(new_admin)` setup flow applies.
+Pause and resume operations require the active pauser once configured; until a
+pauser is configured, they remain admin-only for compatibility. Read APIs and
+existing claims/revocations continue to operate independently. If no admin is
+yet configured, the existing initial `set_admin(new_admin)` setup flow applies.
 
 ### FlowRewards grant event
 
