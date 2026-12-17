@@ -1195,3 +1195,41 @@ describe("cache-control policy for personalized responses (#1056)", () => {
     expect(res.headers["cache-control"] ?? "").not.toMatch(/private|no-store/);
   });
 });
+
+describe("dead-letter operator routes", () => {
+  const supertest = require("supertest");
+  const expressLib = require("express");
+  const { createDeadLetterRouter } = require("../../dead-letter-routes");
+
+  function build(token: string | undefined) {
+    const queue = {
+      listPage: jest.fn().mockResolvedValue({ entries: [], total: 0, nextCursor: null }),
+      requeue: jest.fn().mockResolvedValue(true),
+    };
+    const app = expressLib();
+    app.use(expressLib.json());
+    app.use("/dead-letters", createDeadLetterRouter(queue, token));
+    return { app, queue };
+  }
+
+  it("is closed without a configured or matching token", async () => {
+    await supertest(build(undefined).app).get("/dead-letters").expect(503);
+    await supertest(build("s3cret").app).get("/dead-letters").expect(401);
+  });
+
+  it("requires provenance to requeue and passes it through", async () => {
+    const { app, queue } = build("s3cret");
+    const auth = { Authorization: "Bearer s3cret" };
+    await supertest(app).post("/dead-letters/k/requeue").set(auth).send({}).expect(400);
+    await supertest(app)
+      .post("/dead-letters/k/requeue")
+      .set(auth)
+      .send({ requestedBy: "ops", reason: "fixed" })
+      .expect(202);
+    expect(queue.requeue).toHaveBeenCalledWith("k", {
+      requestedBy: "ops",
+      reason: "fixed",
+      source: "api",
+    });
+  });
+});

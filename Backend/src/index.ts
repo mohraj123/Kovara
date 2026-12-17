@@ -72,7 +72,7 @@ import {
   sentrySinkFromDsn,
   WebhookSink,
 } from "./alerting";
-import { ConfigError, IndexerConfig, loadConfig, parseStartLedger } from "./config";
+import { ConfigError, IndexerConfig, loadConfig, parseStartLedger, toPgPoolOptions } from "./config";
 import pkg from "../package.json";
 
 // ── Config ────────────────────────────────────────────────────────────────────
@@ -152,13 +152,7 @@ const noopAuthMiddleware: AuthMiddleware = (_req, _res, next) => next();
 
 // ── Database ──────────────────────────────────────────────────────────────────
 
-const pgPool = new Pool({
-  connectionString: DATABASE_URL,
-  max: DB_POOL_CONFIG.max,
-  connectionTimeoutMillis: DB_POOL_CONFIG.connectionTimeoutMillis,
-  idleTimeoutMillis: DB_POOL_CONFIG.idleTimeoutMillis,
-  statement_timeout: DB_POOL_CONFIG.statementTimeoutMillis,
-});
+const pgPool = new Pool(toPgPoolOptions(DATABASE_URL, DB_POOL_CONFIG));
 
 async function ensureEventsTable(): Promise<void> {
   // BE-28: Wrap in try/catch so a pre-existing table with a slightly
@@ -851,6 +845,7 @@ async function main(): Promise<void> {
     activityFeed: new PostgresActivityFeed(pgPool),
     analyticsStore: new PostgresAnalyticsStore(pgPool),
     pool: pgPool,
+    deadLetterQueue,
     // #669: exposes the reconciliation run history and discrepancies.
     reconciliationStore,
   });

@@ -85,6 +85,8 @@ import { PostgresAnalyticsStore } from "../analytics/store";
 import { createModerationRouter } from "./routes/moderation";
 import { ModerationStore } from "../verification/moderation";
 import { createActivityRouter } from "./routes/activity";
+import { createDeadLetterRouter } from "../dead-letter-routes";
+import type { DeadLetterQueue } from "../dead-letter";
 import { createReconciliationRouter } from "../reconciliation/routes";
 import type { ReconciliationQueryStore } from "../reconciliation/stores";
 import {
@@ -181,6 +183,9 @@ export interface AppOptions {
    * #659: the paginated, filtered submission feed.
   */
   submissionFeed?: PostgresSubmissionFeed;
+  /** Mounts the token-protected `/dead-letters` operator routes. */
+  deadLetterQueue?: DeadLetterQueue;
+
   /** Activity feed store, mounted when supplied. */
   activityFeed?: import("../submissions/activity").PostgresActivityFeed;
 
@@ -474,6 +479,10 @@ export function createApp(db: Database, options: AppOptions = {}): express.Appli
   if (options.analyticsStore) {
     apiRouter.use("/index", createIndexRouter(options.analyticsStore));
   }
+  if (options.deadLetterQueue) {
+    apiRouter.use("/dead-letters", createDeadLetterRouter(options.deadLetterQueue));
+  }
+
   if (options.activityFeed) {
     apiRouter.use("/activity", createActivityRouter(options.activityFeed));
   }
