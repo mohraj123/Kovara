@@ -17,3 +17,9 @@ deploy-flow-rewards: check-network
 # Locked SDK/host cost model; assertions fail the target on resource growth.
 test-resource-cost:
 	cargo test --locked -p kovara-price-vault --test history_cursor resource_cost -- --nocapture
+
+# CT-42 — Soroban authorization matrix (success + no-state-change denial).
+.PHONY: test-auth-matrix
+test-auth-matrix:
+	cargo test --locked -p kovara-sentinel-pool --test admin_transfer -- --nocapture
+	cargo test --locked -p kovara-index --test updater_admin correction_authority_transfer -- --nocapture

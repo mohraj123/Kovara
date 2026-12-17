@@ -129,3 +129,36 @@ fn a_replaced_admin_nominee_cannot_accept_and_emits_no_completion_event() {
     assert_eq!(client.pending_admin(), None);
     assert_eq!(env.events().all().events().len(), initial_events + 3);
 }
+
+/// CT-42 authorization matrix: success path and no-state-change on denial.
+#[test]
+fn auth_matrix_success_and_denial_leave_state_consistent() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let nominee = Address::generate(&env);
+    let outsider = Address::generate(&env);
+
+    // Denial: outsider cannot propose — pending stays None, threshold unchanged.
+    let threshold_before = client.threshold();
+    assert_eq!(
+        client.try_propose_admin(&outsider, &nominee),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(client.pending_admin(), None);
+    assert_eq!(client.threshold(), threshold_before);
+
+    // Success: admin proposes, nominee accepts.
+    client.propose_admin(&admin, &nominee);
+    assert_eq!(client.pending_admin(), Some(nominee.clone()));
+    client.accept_admin(&nominee);
+    assert_eq!(client.pending_admin(), None);
+
+    // Denial after transfer: old admin cannot act; state (threshold) unchanged.
+    assert_eq!(
+        client.try_set_threshold(&admin, &(threshold_before + 1)),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(client.threshold(), threshold_before);
+    client.set_threshold(&nominee, &(threshold_before + 1));
+    assert_eq!(client.threshold(), threshold_before + 1);
+}

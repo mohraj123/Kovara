@@ -151,6 +151,8 @@ pub enum DataKey {
     ExitCooldown,
     /// `sentinel` -> stake reserved for the active round (CT-14).
     ActiveRoundStakes,
+    /// Nominee for two-step admin transfer (CT-42).
+    PendingAdmin,
 }
 
 /// The lifecycle of a single slash.
@@ -567,6 +569,46 @@ impl SentinelPool {
     ///
     /// # Errors
     /// * [`Error::Unauthorized`] — `admin` is not the configured admin.
+
+    /// Nominate a new admin without transferring control yet (CT-42).
+    pub fn propose_admin(env: Env, admin: Address, nominee: Address) -> Result<(), Error> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::PendingAdmin, &nominee);
+        env.events().publish(
+            (soroban_sdk::symbol_short!("adm_prop"),),
+            (admin, nominee),
+        );
+        Ok(())
+    }
+
+    /// Alias for [`Self::propose_admin`] (CT-42).
+    pub fn transfer_admin(env: Env, admin: Address, nominee: Address) -> Result<(), Error> {
+        Self::propose_admin(env, admin, nominee)
+    }
+
+    /// Nominee accepts admin control. Requires the nominee's signature.
+    pub fn accept_admin(env: Env, nominee: Address) -> Result<(), Error> {
+        let pending: Option<Address> = env.storage().instance().get(&DataKey::PendingAdmin);
+        match pending {
+            Some(p) if p == nominee => {}
+            _ => return Err(Error::Unauthorized),
+        }
+        nominee.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &nominee);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.events().publish(
+            (soroban_sdk::symbol_short!("adm_acc"),),
+            nominee,
+        );
+        Ok(())
+    }
+
+    /// The pending admin nominee, if any.
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
     pub fn set_governance(env: Env, admin: Address, governance: Address) -> Result<(), Error> {
         admin.require_auth();
         Self::require_admin(&env, &admin)?;
