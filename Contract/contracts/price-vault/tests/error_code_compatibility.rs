@@ -41,6 +41,9 @@ fn error_codes_are_unique_within_the_price_vault_contract() {
         Error::InvalidStatusReason as u32,
         Error::AuthorizationNotFound as u32,
         Error::LastAuthorization as u32,
+        Error::CountryCapExceeded as u32,
+        Error::SubmissionNotExpired as u32,
+        Error::CategoryDeprecated as u32,
     ];
 
     for (index, code) in codes.iter().enumerate() {

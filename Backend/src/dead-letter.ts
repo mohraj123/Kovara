@@ -332,3 +332,38 @@ export class DeadLetterQueue {
     return this.store.countPending();
   }
 }
+
+/** Requeued dead letters are kept this long unless configured otherwise. */
+export const DEFAULT_DEAD_LETTER_RETENTION_DAYS = 30;
+
+export function parseRetentionDays(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return DEFAULT_DEAD_LETTER_RETENTION_DAYS;
+  const days = Number(raw);
+  if (!Number.isInteger(days) || days < 1) {
+    throw new Error("DEAD_LETTER_RETENTION_DAYS must be a positive integer");
+  }
+  return days;
+}
+
+/**
+ * Delete one batch of resolved (requeued) dead letters older than the retention
+ * period. Unresolved records (`requeued_at IS NULL`) are never deleted.
+ */
+export async function purgeResolvedDeadLetters(
+  db: { query(sql: string, params: unknown[]): Promise<{ rowCount: number | null }> },
+  retentionDays: number,
+  batchSize = 1_000
+): Promise<number> {
+  const result = await db.query(
+    `DELETE FROM event_dead_letters
+     WHERE idempotency_key IN (
+       SELECT idempotency_key FROM event_dead_letters
+       WHERE requeued_at IS NOT NULL
+         AND requeued_at < NOW() - ($1 * INTERVAL '1 day')
+       ORDER BY requeued_at ASC
+       LIMIT $2
+     )`,
+    [retentionDays, batchSize]
+  );
+  return result.rowCount ?? 0;
+}

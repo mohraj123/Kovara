@@ -80,6 +80,57 @@ export function assertNoChecksumDrift(
   }
 }
 
+/**
+ * Fail startup when a checksummed migration was applied but its file is gone
+ * (deleted or renamed). Legacy records without a checksum are skipped.
+ */
+export function assertNoMissingMigrations(
+  files: readonly string[],
+  applied: ReadonlyMap<string, string | null>
+): void {
+  const present = new Set(files.map(migrationVersion));
+  const missing = [...applied]
+    .filter(([version, checksum]) => checksum !== null && !present.has(version))
+    .map(([version]) => version);
+  if (missing.length > 0) {
+    throw new Error(`Applied migrations are missing from disk: ${missing.join(", ")}`);
+  }
+}
+
+/**
+ * Static safety checks for migration authors. Returns one message per problem.
+ */
+export function validateMigrations(
+  files: readonly string[],
+  readFile: (file: string) => string = (file) => readFileSync(join(MIGRATIONS_DIR, file), "utf-8")
+): string[] {
+  const problems: string[] = [];
+  for (const file of files) {
+    if (!/^\d{3}_[a-z0-9_]+\.sql$/.test(file)) {
+      problems.push(`${file}: name must look like 017_snake_case.sql`);
+    }
+    const raw = readFile(file);
+    const sql = raw.replace(/--.*$/gm, "");
+    if (/^\s*(BEGIN|COMMIT|ROLLBACK)\s*;/im.test(sql)) {
+      problems.push(`${file}: the runner owns the transaction; remove BEGIN/COMMIT/ROLLBACK`);
+    }
+    if (/\b(DROP\s+(TABLE|COLUMN)|TRUNCATE)\b/i.test(sql) && !/--\s*destructive-ok:/i.test(raw)) {
+      problems.push(`${file}: destructive statement needs a "-- destructive-ok: <reason>" comment`);
+    }
+  }
+  return problems;
+}
+
+/** Entry point for `npm run migrate:validate`. */
+export function validateMigrationsDir(): void {
+  const files = readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith(".sql"));
+  const problems = validateMigrations(files.sort());
+  if (problems.length > 0) {
+    throw new Error(`Migration validation failed:\n${problems.join("\n")}`);
+  }
+  console.log(`[migrate] ${files.length} migration files passed validation`);
+}
+
 /** Read a positive millisecond setting, falling back when unset. */
 function migrationTiming(name: string, fallback: number): number {
   const raw = process.env[name]?.trim() ?? "";
@@ -149,14 +200,15 @@ export async function runMigrations(pool: Pool, options: MigrationRunOptions = {
 
   const client = await pool.connect();
   try {
-    await ensureSchemaTable(client);
-
     await acquireMigrationLock(client, { timeoutMs, pollMs, now, sleep });
 
     try {
+      // Under the lock: concurrent CREATE TABLE IF NOT EXISTS can still collide.
+      await ensureSchemaTable(client);
       const applied = await getAppliedMigrations(client);
       const files = listFiles();
 
+      assertNoMissingMigrations(files, applied);
       assertNoChecksumDrift(files, applied, readMigration);
 
       const pending = files.filter((f) => !isApplied(f, applied));

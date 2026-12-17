@@ -72,6 +72,27 @@ touch migrations/006_description.sql
 # Write your DDL, then restart the indexer.
 ```
 
+### Validating and recovering
+
+Run before committing a migration:
+
+```bash
+npm run migrate:validate
+```
+
+It checks file names, rejects `BEGIN`/`COMMIT`/`ROLLBACK`, and requires a
+`-- destructive-ok: <reason>` comment for `DROP TABLE`, `DROP COLUMN` or `TRUNCATE`.
+
+There are no down migrations. To recover:
+
+1. Stop the indexer so nothing else migrates.
+2. A migration that fails is rolled back and skipped with a warning; fix the
+   file and restart.
+3. A bad migration that already applied: add a new forward migration that undoes
+   it. Never edit or delete an applied file, or startup fails on drift.
+4. If data was lost, restore the last backup (`npm run restore`) and check it
+   with `npm run backup:validate`.
+
 ## Schema Versioning
 
 The indexer uses a `schema_version` table to track which migrations have been applied:
@@ -1147,6 +1168,54 @@ Configuration (both optional):
 | --- | --- | --- |
 | `RECONCILIATION_INTERVAL_MS` | `3600000` | Reconciliation tick interval |
 | `RECONCILIATION_CATCH_UP_DAYS` | `7` | How many days back to catch up |
+
+## Operational Recovery Runbook
+
+Use this runbook to recover the indexer after a failed deploy, a bad migration,
+or a data incident.
+
+### Prerequisites
+
+- Access to the deployment environment and its environment variables.
+- `DATABASE_URL` for the affected database.
+- `pg_restore` or `psql` on the host that runs the recovery.
+- The most recent backup dump and its manifest (`manifest.json`).
+- A copy of the current logs so you can confirm the failure cause later.
+
+### Verification steps
+
+1. Confirm the indexer health and version endpoints respond.
+2. Check that the database is reachable and migrations are at the expected head.
+3. Inspect `event_dead_letters` for failed events that were not requeued.
+4. Compare the backup dump with its manifest before any restore:
+   ```bash
+   node scripts/validate-backup.js <dump> <manifest.json>
+   ```
+5. After recovery, confirm new ledgers are ingested and row counts match the
+   backup manifest.
+
+### Recovery procedure
+
+1. Stop the API and indexer processes so no writes race the recovery.
+2. For failed events, requeue the affected dead-letter entries and let the
+   indexer process them again from the recorded ledger.
+3. For database loss, restore the verified backup:
+   ```bash
+   DATABASE_URL=postgresql://… node scripts/restore.js <dump> <manifest.json> --yes
+   ```
+4. Run reconciliation and check the latest run for unresolved discrepancies.
+5. Start the services again and watch the logs for repeated failures.
+
+### Failure handling
+
+- **Backup does not match its manifest:** stop. Do not restore that dump. Pick
+  an older verified backup and report the corrupt one.
+- **Restore validation fails:** the row counts do not match the manifest. Keep
+  the database as is, capture the failure output, and escalate before retrying.
+- **Dead-letter requeue fails again:** the event is permanent. Fix the handler
+  or the payload first; do not requeue it in a loop.
+- **Reconciliation still reports discrepancies:** do not delete or edit
+  aggregates by hand. Record the run date and escalate to the maintainers.
 
 ## Troubleshooting
 

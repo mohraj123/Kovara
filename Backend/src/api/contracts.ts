@@ -8,6 +8,18 @@ export interface ApiErrorResponse {
   code: string;
 }
 
+/** True when a body carries a non-empty `error` message and a stable `code`. */
+export function isApiErrorResponse(body: unknown): body is ApiErrorResponse {
+  if (!body || typeof body !== "object") return false;
+  const { error, code } = body as Record<string, unknown>;
+  return (
+    typeof error === "string" &&
+    error.length > 0 &&
+    typeof code === "string" &&
+    /^[A-Z][A-Z0-9_]*$/.test(code)
+  );
+}
+
 /** Shared pagination envelope included in list responses. */
 export interface PaginationResponse {
   limit: number;

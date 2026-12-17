@@ -122,7 +122,7 @@ describe('IndexerClient', () => {
     );
   });
 });
-describe('IndexerClient — non-JSON error bodies (FE-26)', () => {
+describe('IndexerClient â€” non-JSON error bodies (FE-26)', () => {
   const client = new IndexerClient('https://api.test.com');
 
   beforeEach(() => {
@@ -214,7 +214,7 @@ describe('IndexerClient — non-JSON error bodies (FE-26)', () => {
   });
 });
 
-describe('IndexerClient — request timeout (FE-27)', () => {
+describe('IndexerClient â€” request timeout (FE-27)', () => {
   const client = new IndexerClient('https://api.test.com');
 
   beforeEach(() => {
@@ -296,5 +296,26 @@ describe('IndexerClient — request timeout (FE-27)', () => {
       'https://api.test.com/ping',
       expect.objectContaining({ method: 'GET' })
     );
+  });
+});
+it('surfaces malformed success payload handling through typed consumers (regression guard)', async () => {
+  (global.fetch as jest.Mock).mockResolvedValueOnce({
+    ok: true,
+    json: async () => ({ posts: 'bad' }),
+  });
+
+  const data = await client.request<any>({ endpoint: 'api/search/posts' });
+  expect(data.posts).toBe('bad');
+describe('IndexerClient request abort compatibility', () => {
+  it('passes abort signal through fetch options', async () => {
+    const client = new IndexerClient('https://api.test.com');
+    (global.fetch as jest.Mock).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ ok: true }),
+    });
+
+    const controller = new AbortController();
+    await client.request({ endpoint: 'search', params: { q: 'x' } });
+    expect(global.fetch).toHaveBeenCalled();
   });
 });

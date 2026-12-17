@@ -243,3 +243,19 @@ describe("toRunDate", () => {
     expect(toRunDate(new Date("2026-09-26T23:59:59.000Z"))).toBe("2026-09-26");
   });
 });
+
+describe("reconcileLikeCounts", () => {
+  const { reconcileLikeCounts } = require("../handlers/like");
+
+  it("recomputes drifted counts from like rows and reports them once", async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({ rows: [{ id: "7" }] })
+      .mockResolvedValueOnce({ rows: [] });
+
+    expect(await reconcileLikeCounts({ query })).toEqual(["7"]);
+    expect(await reconcileLikeCounts({ query })).toEqual([]);
+    expect(query.mock.calls[0][0]).toContain("SELECT COUNT(*) FROM likes");
+    expect(query.mock.calls[0][0]).not.toContain("+ 1");
+  });
+});

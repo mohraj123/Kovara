@@ -81,6 +81,33 @@ export class EventStore {
     return result.rowCount ? String(result.rows[0].value) : null;
   }
 
+  /**
+   * Mark an event processed and advance the cursor in one transaction, so the
+   * checkpoint can never point past an event that is not recorded as done.
+   */
+  async commitProcessed(eventId: string, cursor: string): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `UPDATE events SET status = 'processed', processed_at = COALESCE(processed_at, NOW())
+         WHERE event_id = $1`,
+        [eventId]
+      );
+      await client.query(
+        `INSERT INTO stream_state (key, value, updated_at) VALUES ($1, $2, NOW())
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+        [STREAM_CURSOR_KEY, cursor]
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
   // ── Event status tracking (BA-030) ─────────────────────────────────────────
 
   /**

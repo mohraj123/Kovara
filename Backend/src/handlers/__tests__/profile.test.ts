@@ -488,3 +488,29 @@ describe("handleProfileSet — length limits and partial updates (BE-030)", () =
     expect(db.upsertProfile).not.toHaveBeenCalled();
   });
 });
+
+describe("profile change history", () => {
+  it("appends one entry per applied change and none for a replay", async () => {
+    const db = makeMockDb();
+    const history = { append: jest.fn().mockResolvedValue(undefined) };
+    const event = { user: "gabc", username: "ada", creator_token: "", ledger: 5 };
+
+    db.getProfile.mockResolvedValueOnce(null);
+    await handleProfileSet(db, event, history);
+    db.getProfile.mockResolvedValueOnce({
+      address: "GABC",
+      username: "ada",
+      creator_token: "",
+      updated_ledger: 5,
+    });
+    await handleProfileSet(db, event, history);
+
+    expect(history.append).toHaveBeenCalledTimes(1);
+    expect(history.append).toHaveBeenCalledWith({
+      address: "GABC",
+      ledger: 5,
+      username: "ada",
+      creator_token: "",
+    });
+  });
+});

@@ -334,3 +334,26 @@ function captureConfigError(fn: () => unknown): ConfigError {
   }
   throw new Error("Expected a ConfigError to be thrown");
 }
+
+describe("database pool wiring", () => {
+  const { toPgPoolOptions, parseDatabasePoolConfig: parse } = require("../config");
+
+  it("maps every setting onto the pg pool options", () => {
+    const options = toPgPoolOptions(
+      "postgres://db",
+      parse({
+        DB_POOL_MAX: "3",
+        DB_POOL_CONNECTION_TIMEOUT_MS: "10",
+        DB_POOL_IDLE_TIMEOUT_MS: "20",
+        DB_STATEMENT_TIMEOUT_MS: "30",
+      })
+    );
+    expect(options).toEqual({
+      connectionString: "postgres://db",
+      max: 3,
+      connectionTimeoutMillis: 10,
+      idleTimeoutMillis: 20,
+      statement_timeout: 30,
+    });
+  });
+});

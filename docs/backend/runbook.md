@@ -408,6 +408,25 @@ corrupted dump is indistinguishable from a good one. Keep the dump and its
 manifest together — a dump without its manifest cannot be validated or restored
 by the scripts.
 
+#### Encrypted backups
+
+Set an external key when creating a backup to encrypt the dump with AES-256-GCM:
+
+```bash
+cd Backend
+DATABASE_URL=postgresql://… BACKUP_ENCRYPTION_KEY="$(cat /run/secrets/backup-key)" npm run backup -- --out backups
+```
+
+`BACKUP_ENCRYPTION_KEY` supplies the key directly; `BACKUP_ENCRYPTION_KEY_FILE`
+reads it from a file instead (set only one). The key is never stored in the dump
+or manifest. The manifest records the encryption metadata and still holds the
+plaintext size and SHA-256, so validation and restore prove the decrypted bytes
+are intact before touching the database.
+
+Supply the same key to `backup:validate` and `restore`; without it an encrypted
+backup is rejected with an `encryption_key` failure. `restore --dry-run` also
+works with encrypted backups and reports the encryption algorithm.
+
 ### 9.2 Validate a backup
 
 Run this before trusting a backup, and on a schedule against the most recent one

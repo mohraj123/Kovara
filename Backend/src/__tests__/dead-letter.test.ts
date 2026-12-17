@@ -192,3 +192,20 @@ describe("DeadLetterQueue", () => {
     await expect(queue.listPage(10, "-1")).rejects.toThrow(RangeError);
   });
 });
+
+describe("dead-letter retention", () => {
+  const { purgeResolvedDeadLetters, parseRetentionDays } = require("../dead-letter");
+
+  it("only ever deletes resolved records", async () => {
+    const query = jest.fn().mockResolvedValue({ rowCount: 2 });
+    expect(await purgeResolvedDeadLetters({ query }, 7)).toBe(2);
+    expect(query.mock.calls[0][0]).toContain("requeued_at IS NOT NULL");
+    expect(query.mock.calls[0][1]).toEqual([7, 1000]);
+  });
+
+  it("is configurable and rejects bad values", () => {
+    expect(parseRetentionDays("14")).toBe(14);
+    expect(parseRetentionDays(undefined)).toBe(30);
+    expect(() => parseRetentionDays("0")).toThrow(/DEAD_LETTER_RETENTION_DAYS/);
+  });
+});

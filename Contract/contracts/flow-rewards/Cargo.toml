@@ -3,6 +3,7 @@ name = "kovara-flow-rewards"
 version = "0.1.0"
 edition = "2021"
 publish = false
+description = "FlowRewards Soroban contract; deploy via guarded Contract/Makefile targets."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
