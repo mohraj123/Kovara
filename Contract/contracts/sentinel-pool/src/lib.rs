@@ -57,6 +57,18 @@ pub const DEFAULT_APPEAL_WINDOW_LEDGERS: u64 = 604_800;
 /// every reachable `slashed_at`.
 pub const MAX_APPEAL_WINDOW_LEDGERS: u64 = 6_000_000;
 
+/// Default exit-request cooldown, in ledger sequence numbers (CT-13).
+pub const DEFAULT_EXIT_COOLDOWN_LEDGERS: u64 = 100;
+/// Upper bound on the exit-request cooldown (CT-13).
+pub const MAX_EXIT_COOLDOWN_LEDGERS: u64 = 6_000_000;
+
+/// Default verifier role name (CT-11).
+pub const ROLE_VERIFIER: &str = "verifier";
+/// Senior verifier role name (CT-11).
+pub const ROLE_SENIOR: &str = "senior";
+/// Junior verifier role name (CT-11).
+pub const ROLE_JUNIOR: &str = "junior";
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -83,6 +95,18 @@ pub enum Error {
     UnknownProof = 14,
     /// The evidence is missing a proof reference or a URI.
     InvalidEvidence = 15,
+    /// The requested verifier role or stake tier is invalid (CT-11).
+    InvalidRole = 16,
+    /// The exit cooldown is out of range (CT-13).
+    InvalidCooldown = 17,
+    /// The exit-request cooldown has not elapsed (CT-13).
+    ExitCooldownActive = 18,
+    /// The withdrawal exceeds the unreserved balance (CT-14).
+    InsufficientUnreservedBalance = 19,
+    /// A stake delegation does not exist or is too small (CT-12).
+    DelegationNotFound = 20,
+    /// More sentinels supplied than the caller's cap allows.
+    TooManySentinels = 21,
 }
 
 #[contracttype]
@@ -107,6 +131,22 @@ pub enum DataKey {
     Governance,
     /// Appeal window in ledger sequence numbers.
     AppealWindow,
+    /// `role` -> minimum stake tier (CT-11).
+    RoleMinStakes,
+    /// `sentinel` -> verifier role (CT-11).
+    SentinelRoles,
+    /// `delegator` -> total amount delegated out (CT-12).
+    DelegatedOut,
+    /// `delegatee` -> total amount delegated in (CT-12).
+    DelegatedIn,
+    /// `(delegator, delegatee)` -> delegated amount (CT-12).
+    Delegation(Address, Address),
+    /// `sentinel` -> exit request ledger (CT-13).
+    ExitRequestedAt,
+    /// Exit cooldown in ledgers (CT-13).
+    ExitCooldown,
+    /// `sentinel` -> stake reserved for the active round (CT-14).
+    ActiveRoundStakes,
 }
 
 /// The lifecycle of a single slash.
@@ -273,6 +313,71 @@ pub struct GovernanceUpdatedEvent {
     #[topic]
     pub actor: Address,
     pub governance: Address,
+}
+
+/// Emitted when a role's minimum stake tier changes (CT-11).
+#[contractevent]
+#[derive(Clone)]
+pub struct RoleTierUpdatedEvent {
+    #[topic]
+    pub actor: Address,
+    #[topic]
+    pub role: Symbol,
+    pub min_stake: i128,
+}
+
+/// Emitted when a sentinel's role changes (CT-11).
+#[contractevent]
+#[derive(Clone)]
+pub struct SentinelRoleUpdatedEvent {
+    #[topic]
+    pub actor: Address,
+    #[topic]
+    pub sentinel: Address,
+    pub role: Symbol,
+}
+
+/// Emitted when stake is delegated (CT-12).
+#[contractevent]
+#[derive(Clone)]
+pub struct StakeDelegatedEvent {
+    #[topic]
+    pub delegator: Address,
+    #[topic]
+    pub delegatee: Address,
+    pub amount: i128,
+}
+
+/// Emitted when a delegation is revoked (CT-12).
+#[contractevent]
+#[derive(Clone)]
+pub struct DelegationRevokedEvent {
+    #[topic]
+    pub delegator: Address,
+    #[topic]
+    pub delegatee: Address,
+    pub amount: i128,
+}
+
+/// Emitted when a sentinel requests to exit (CT-13).
+#[contractevent]
+#[derive(Clone)]
+pub struct ExitRequestedEvent {
+    #[topic]
+    pub sentinel: Address,
+    pub requested_at: u64,
+    pub withdrawable_at: u64,
+}
+
+/// Emitted when the active-round stake reservation changes (CT-14).
+#[contractevent]
+#[derive(Clone)]
+pub struct ActiveRoundStakeUpdatedEvent {
+    #[topic]
+    pub actor: Address,
+    #[topic]
+    pub sentinel: Address,
+    pub amount: i128,
 }
 
 #[contract]
@@ -446,6 +551,11 @@ impl SentinelPool {
         if new_total < min_stake {
             return Err(Error::StakeBelowMinimum);
         }
+        // CT-11: the sentinel's role tier is enforced independently.
+        let role = Self::sentinel_role(env.clone(), sentinel.clone());
+        if new_total < Self::role_min_stake(env.clone(), role) {
+            return Err(Error::StakeBelowMinimum);
+        }
 
         stakes.set(sentinel.clone(), new_total);
         env.storage().instance().set(&DataKey::Stakes, &stakes);
@@ -565,6 +675,14 @@ impl SentinelPool {
             return Err(Error::InsufficientBalance);
         }
 
+        // CT-12 + CT-14: only unreserved, non-delegated balance is withdrawable.
+        let unreserved = current
+            .saturating_sub(Self::delegated_in(env.clone(), sentinel.clone()))
+            .saturating_sub(Self::active_round_stake(env.clone(), sentinel.clone()));
+        if amount > unreserved {
+            return Err(Error::InsufficientUnreservedBalance);
+        }
+
         let lock_period: u64 = env
             .storage()
             .instance()
@@ -581,6 +699,21 @@ impl SentinelPool {
             let elapsed = u64::from(env.ledger().sequence()).saturating_sub(last_staked);
             if elapsed < lock_period {
                 return Err(Error::LockPeriodActive);
+            }
+        }
+
+        // CT-13: an exit request composes with the lock period by requiring
+        // both the cooldown and the lock to have elapsed.
+        let requests: Map<Address, u64> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ExitRequestedAt)
+            .unwrap_or_else(|| Map::new(&env));
+        if let Some(requested_at) = requests.get(sentinel.clone()) {
+            let cooldown = Self::exit_cooldown(env.clone());
+            let elapsed = u64::from(env.ledger().sequence()).saturating_sub(requested_at);
+            if elapsed < cooldown {
+                return Err(Error::ExitCooldownActive);
             }
         }
 
@@ -897,6 +1030,555 @@ impl SentinelPool {
             .unwrap_or_else(|| Map::new(&env));
 
         records.get(proof_ref)
+    }
+
+    pub fn slash_history(
+        env: Env,
+        sentinel: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<SlashRecord>, Error> {
+        if limit == 0 || limit > 50 {
+            return Err(Error::InvalidAmount);
+        }
+        let records: Map<String, SlashRecord> = env
+            .storage()
+            .instance()
+            .get(&DataKey::SlashProofs)
+            .unwrap_or_else(|| Map::new(&env));
+        let mut page = Vec::new(&env);
+        let mut matched: u32 = 0;
+        let keys = records.keys();
+        let mut i: u32 = 0;
+        let total = keys.len();
+        while i < total {
+            let key = keys.get(i).unwrap();
+            if let Some(record) = records.get(key) {
+                if record.sentinel == sentinel {
+                    if matched >= offset && page.len() < limit {
+                        page.push_back(record);
+                    }
+                    matched += 1;
+                    if page.len() == limit {
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        Ok(page)
+    }
+
+    pub fn unresolved_slash_cases(
+        env: Env,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<SlashRecord>, Error> {
+        if limit == 0 || limit > 50 {
+            return Err(Error::InvalidAmount);
+        }
+        let records: Map<String, SlashRecord> = env
+            .storage()
+            .instance()
+            .get(&DataKey::SlashProofs)
+            .unwrap_or_else(|| Map::new(&env));
+        let mut page = Vec::new(&env);
+        let mut matched: u32 = 0;
+        let keys = records.keys();
+        let mut i: u32 = 0;
+        let total = keys.len();
+        while i < total {
+            let key = keys.get(i).unwrap();
+            if let Some(record) = records.get(key) {
+                if record.outcome == SlashOutcome::Pending {
+                    if matched >= offset && page.len() < limit {
+                        page.push_back(record);
+                    }
+                    matched += 1;
+                    if page.len() == limit {
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        Ok(page)
+    // ── CT-11: minimum stake tiers by verifier role ──────────────────────
+
+    /// Admin-only. Set or replace the minimum stake tier for `role`.
+    pub fn set_role_min_stake(
+        env: Env,
+        admin: Address,
+        role: Symbol,
+        min_stake: i128,
+    ) -> Result<(), Error> {
+        if min_stake <= 0 {
+            return Err(Error::InvalidStake);
+        }
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+
+        let mut tiers: Map<Symbol, i128> = env
+            .storage()
+            .instance()
+            .get(&DataKey::RoleMinStakes)
+            .unwrap_or_else(|| Map::new(&env));
+        tiers.set(role.clone(), min_stake);
+        env.storage().instance().set(&DataKey::RoleMinStakes, &tiers);
+
+        RoleTierUpdatedEvent {
+            actor: admin,
+            role,
+            min_stake,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Alias for [`Self::set_role_min_stake`].
+    pub fn set_min_stake_for_role(
+        env: Env,
+        admin: Address,
+        role: Symbol,
+        min_stake: i128,
+    ) -> Result<(), Error> {
+        Self::set_role_min_stake(env, admin, role, min_stake)
+    }
+
+    /// The minimum stake tier for `role`; falls back to the global min stake.
+    pub fn role_min_stake(env: Env, role: Symbol) -> i128 {
+        let default = Self::min_stake(env.clone());
+        let tiers: Map<Symbol, i128> = env
+            .storage()
+            .instance()
+            .get(&DataKey::RoleMinStakes)
+            .unwrap_or_else(|| Map::new(&env));
+        tiers.get(role).unwrap_or(default)
+    }
+
+    /// Admin-only. Assign a verifier role to a sentinel.
+    pub fn set_sentinel_role(
+        env: Env,
+        admin: Address,
+        sentinel: Address,
+        role: Symbol,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+
+        let mut roles: Map<Address, Symbol> = env
+            .storage()
+            .instance()
+            .get(&DataKey::SentinelRoles)
+            .unwrap_or_else(|| Map::new(&env));
+        roles.set(sentinel.clone(), role.clone());
+        env.storage().instance().set(&DataKey::SentinelRoles, &roles);
+
+        SentinelRoleUpdatedEvent {
+            actor: admin,
+            sentinel,
+            role,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// The sentinel's role; defaults to `verifier`.
+    pub fn sentinel_role(env: Env, sentinel: Address) -> Symbol {
+        let roles: Map<Address, Symbol> = env
+            .storage()
+            .instance()
+            .get(&DataKey::SentinelRoles)
+            .unwrap_or_else(|| Map::new(&env));
+        roles
+            .get(sentinel)
+            .unwrap_or_else(|| Symbol::new(&env, ROLE_VERIFIER))
+    }
+
+    /// Effective minimum stake for a sentinel given its role tier.
+    pub fn required_stake_for(env: Env, sentinel: Address) -> i128 {
+        let global = Self::min_stake(env.clone());
+        let role = Self::sentinel_role(env.clone(), sentinel);
+        let tier = Self::role_min_stake(env, role);
+        if tier > global {
+            tier
+        } else {
+            global
+        }
+    }
+
+    // ── CT-12: stake delegation with explicit revocation ────────────────
+
+    /// Delegate `amount` of stake from `delegator` to `delegatee`.
+    pub fn delegate(
+        env: Env,
+        delegator: Address,
+        delegatee: Address,
+        amount: i128,
+    ) -> Result<(), Error> {
+        if amount <= 0 {
+            return Err(Error::InvalidStake);
+        }
+        if delegator == delegatee {
+            return Err(Error::InvalidAmount);
+        }
+        delegator.require_auth();
+
+        let mut stakes: Map<Address, i128> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Stakes)
+            .unwrap_or_else(|| Map::new(&env));
+        let delegator_balance = stakes.get(delegator.clone()).unwrap_or(0);
+        let available = delegator_balance
+            .saturating_sub(Self::delegated_out(env.clone(), delegator.clone()))
+            .saturating_sub(Self::active_round_stake(env.clone(), delegator.clone()));
+        if amount > available {
+            return Err(Error::InsufficientBalance);
+        }
+
+        let delegatee_balance = stakes.get(delegatee.clone()).unwrap_or(0);
+        let new_delegatee = delegatee_balance
+            .checked_add(amount)
+            .ok_or(Error::InvalidStake)?;
+        stakes.set(delegator.clone(), delegator_balance - amount);
+        stakes.set(delegatee.clone(), new_delegatee);
+        env.storage().instance().set(&DataKey::Stakes, &stakes);
+
+        let mut outs: Map<Address, i128> = env
+            .storage()
+            .instance()
+            .get(&DataKey::DelegatedOut)
+            .unwrap_or_else(|| Map::new(&env));
+        let out = outs.get(delegator.clone()).unwrap_or(0);
+        outs.set(
+            delegator.clone(),
+            out.checked_add(amount).ok_or(Error::InvalidAmount)?,
+        );
+        env.storage().instance().set(&DataKey::DelegatedOut, &outs);
+
+        let mut ins: Map<Address, i128> = env
+            .storage()
+            .instance()
+            .get(&DataKey::DelegatedIn)
+            .unwrap_or_else(|| Map::new(&env));
+        let delegated_in = ins.get(delegatee.clone()).unwrap_or(0);
+        ins.set(
+            delegatee.clone(),
+            delegated_in.checked_add(amount).ok_or(Error::InvalidAmount)?,
+        );
+        env.storage().instance().set(&DataKey::DelegatedIn, &ins);
+
+        let pair = DataKey::Delegation(delegator.clone(), delegatee.clone());
+        let existing: i128 = env.storage().instance().get(&pair).unwrap_or(0);
+        env.storage().instance().set(
+            &pair,
+            &existing.checked_add(amount).ok_or(Error::InvalidAmount)?,
+        );
+
+        StakeDelegatedEvent {
+            delegator,
+            delegatee,
+            amount,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Revoke `amount` of an existing delegation, returning stake to the delegator.
+    pub fn revoke_delegation(
+        env: Env,
+        delegator: Address,
+        delegatee: Address,
+        amount: i128,
+    ) -> Result<(), Error> {
+        if amount <= 0 {
+            return Err(Error::InvalidStake);
+        }
+        delegator.require_auth();
+
+        let pair = DataKey::Delegation(delegator.clone(), delegatee.clone());
+        let existing: i128 = env.storage().instance().get(&pair).unwrap_or(0);
+        if existing <= 0 || amount > existing {
+            return Err(Error::DelegationNotFound);
+        }
+
+        let mut stakes: Map<Address, i128> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Stakes)
+            .unwrap_or_else(|| Map::new(&env));
+        let delegatee_balance = stakes.get(delegatee.clone()).unwrap_or(0);
+        if amount > delegatee_balance {
+            return Err(Error::InsufficientBalance);
+        }
+        let delegator_balance = stakes.get(delegator.clone()).unwrap_or(0);
+        stakes.set(delegatee.clone(), delegatee_balance - amount);
+        stakes.set(
+            delegator.clone(),
+            delegator_balance
+                .checked_add(amount)
+                .ok_or(Error::InvalidStake)?,
+        );
+        env.storage().instance().set(&DataKey::Stakes, &stakes);
+
+        let mut outs: Map<Address, i128> = env
+            .storage()
+            .instance()
+            .get(&DataKey::DelegatedOut)
+            .unwrap_or_else(|| Map::new(&env));
+        let out = outs.get(delegator.clone()).unwrap_or(0);
+        outs.set(delegator.clone(), out.saturating_sub(amount));
+        env.storage().instance().set(&DataKey::DelegatedOut, &outs);
+
+        let mut ins: Map<Address, i128> = env
+            .storage()
+            .instance()
+            .get(&DataKey::DelegatedIn)
+            .unwrap_or_else(|| Map::new(&env));
+        let delegated_in = ins.get(delegatee.clone()).unwrap_or(0);
+        ins.set(delegatee.clone(), delegated_in.saturating_sub(amount));
+        env.storage().instance().set(&DataKey::DelegatedIn, &ins);
+
+        if amount == existing {
+            env.storage().instance().remove(&pair);
+        } else {
+            env.storage().instance().set(&pair, &(existing - amount));
+        }
+
+        DelegationRevokedEvent {
+            delegator,
+            delegatee,
+            amount,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Delegated amount recorded for one `(delegator, delegatee)` pair.
+    pub fn delegation(env: Env, delegator: Address, delegatee: Address) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Delegation(delegator, delegatee))
+            .unwrap_or(0)
+    }
+
+    /// Total stake currently delegated out by `delegator`.
+    pub fn delegated_out(env: Env, delegator: Address) -> i128 {
+        let map: Map<Address, i128> = env
+            .storage()
+            .instance()
+            .get(&DataKey::DelegatedOut)
+            .unwrap_or_else(|| Map::new(&env));
+        map.get(delegator).unwrap_or(0)
+    }
+
+    /// Total stake currently delegated in to `delegatee`.
+    pub fn delegated_in(env: Env, delegatee: Address) -> i128 {
+        let map: Map<Address, i128> = env
+            .storage()
+            .instance()
+            .get(&DataKey::DelegatedIn)
+            .unwrap_or_else(|| Map::new(&env));
+        map.get(delegatee).unwrap_or(0)
+    }
+
+    // ── CT-13: verifier exit request cooldown ───────────────────────────
+
+    /// Admin-only. Set the exit-request cooldown in ledgers.
+    pub fn set_exit_cooldown(env: Env, admin: Address, cooldown: u64) -> Result<(), Error> {
+        if cooldown > MAX_EXIT_COOLDOWN_LEDGERS {
+            return Err(Error::InvalidCooldown);
+        }
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::ExitCooldown, &cooldown);
+        Ok(())
+    }
+
+    /// Exit-request cooldown in ledgers.
+    pub fn exit_cooldown(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::ExitCooldown)
+            .unwrap_or(DEFAULT_EXIT_COOLDOWN_LEDGERS)
+    }
+
+    /// Record an exit request for `sentinel`, starting the cooldown.
+    pub fn request_exit(env: Env, sentinel: Address) -> Result<(), Error> {
+        sentinel.require_auth();
+        let now = u64::from(env.ledger().sequence());
+        let mut requests: Map<Address, u64> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ExitRequestedAt)
+            .unwrap_or_else(|| Map::new(&env));
+        requests.set(sentinel.clone(), now);
+        env.storage()
+            .instance()
+            .set(&DataKey::ExitRequestedAt, &requests);
+
+        let cooldown = Self::exit_cooldown(env.clone());
+        ExitRequestedEvent {
+            sentinel: sentinel.clone(),
+            requested_at: now,
+            withdrawable_at: now.saturating_add(cooldown),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a pending exit request.
+    pub fn cancel_exit(env: Env, sentinel: Address) -> Result<(), Error> {
+        sentinel.require_auth();
+        let mut requests: Map<Address, u64> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ExitRequestedAt)
+            .unwrap_or_else(|| Map::new(&env));
+        requests.remove(sentinel);
+        env.storage()
+            .instance()
+            .set(&DataKey::ExitRequestedAt, &requests);
+        Ok(())
+    }
+
+    /// The ledger at which `sentinel` requested to exit, if any.
+    pub fn exit_requested_at(env: Env, sentinel: Address) -> Option<u64> {
+        let requests: Map<Address, u64> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ExitRequestedAt)
+            .unwrap_or_else(|| Map::new(&env));
+        requests.get(sentinel)
+    }
+
+    /// Earliest ledger at which `sentinel` can withdraw, combining the stake
+    /// lock period and any exit-request cooldown.
+    pub fn withdrawable_at(env: Env, sentinel: Address) -> Option<u64> {
+        let staked_at: Map<Address, u64> = env
+            .storage()
+            .instance()
+            .get(&DataKey::StakedAt)
+            .unwrap_or_else(|| Map::new(&env));
+        let last_staked = staked_at.get(sentinel.clone())?;
+        let lock_period: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::LockPeriod)
+            .unwrap_or(0);
+        let mut at = last_staked.saturating_add(lock_period);
+        if let Some(requested_at) = Self::exit_requested_at(env.clone(), sentinel) {
+            let cooldown_at = requested_at.saturating_add(Self::exit_cooldown(env.clone()));
+            if cooldown_at > at {
+                at = cooldown_at;
+            }
+        }
+        Some(at)
+    }
+
+    // ── CT-14: reserve stake for the active round ───────────────────────
+
+    /// Admin-only. Reserve `amount` of `sentinel`'s stake for the active round.
+    pub fn set_active_round_stake(
+        env: Env,
+        admin: Address,
+        sentinel: Address,
+        amount: i128,
+    ) -> Result<(), Error> {
+        if amount < 0 {
+            return Err(Error::InvalidStake);
+        }
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        if amount > Self::balance(env.clone(), sentinel.clone()) {
+            return Err(Error::InsufficientBalance);
+        }
+
+        let mut stakes: Map<Address, i128> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ActiveRoundStakes)
+            .unwrap_or_else(|| Map::new(&env));
+        if amount == 0 {
+            stakes.remove(sentinel.clone());
+        } else {
+            stakes.set(sentinel.clone(), amount);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::ActiveRoundStakes, &stakes);
+
+        ActiveRoundStakeUpdatedEvent {
+            actor: admin,
+            sentinel,
+            amount,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Alias to clear the active-round reservation.
+    pub fn clear_active_round_stake(
+        env: Env,
+        admin: Address,
+        sentinel: Address,
+    ) -> Result<(), Error> {
+        Self::set_active_round_stake(env, admin, sentinel, 0)
+    }
+
+    /// Stake reserved for the active round for `sentinel`.
+    pub fn active_round_stake(env: Env, sentinel: Address) -> i128 {
+        let stakes: Map<Address, i128> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ActiveRoundStakes)
+            .unwrap_or_else(|| Map::new(&env));
+        stakes.get(sentinel).unwrap_or(0)
+    }
+
+    // ── Eligibility helpers used by role tiers ──────────────────────────
+
+    /// Whether `sentinel` is eligible at `at_ledger`.
+    pub fn is_eligible(env: Env, sentinel: Address, at_ledger: u32) -> bool {
+        if Self::balance(env.clone(), sentinel.clone())
+            < Self::required_stake_for(env.clone(), sentinel.clone())
+        {
+            return false;
+        }
+        let lock_period: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::LockPeriod)
+            .unwrap_or(0);
+        let staked_at: Map<Address, u64> = env
+            .storage()
+            .instance()
+            .get(&DataKey::StakedAt)
+            .unwrap_or_else(|| Map::new(&env));
+        let last_staked = staked_at.get(sentinel).unwrap_or(0);
+        u64::from(at_ledger).saturating_sub(last_staked) >= lock_period
+    }
+
+    /// Sum the eligible stake of a bounded set of sentinels.
+    pub fn eligible_stake(
+        env: Env,
+        sentinels: soroban_sdk::Vec<Address>,
+        at_ledger: u32,
+        max: u32,
+    ) -> Result<i128, Error> {
+        if sentinels.len() > max {
+            return Err(Error::TooManySentinels);
+        }
+        let mut total: i128 = 0;
+        for sentinel in sentinels.iter() {
+            if Self::is_eligible(env.clone(), sentinel.clone(), at_ledger) {
+                total = total
+                    .checked_add(Self::balance(env.clone(), sentinel))
+                    .ok_or(Error::InvalidStake)?;
+            }
+        }
+        Ok(total)
     }
 }
 

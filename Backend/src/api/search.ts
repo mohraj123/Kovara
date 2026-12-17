@@ -52,6 +52,9 @@ export interface SearchResponse {
 /** Longest accepted search phrase, after normalization. */
 export const MAX_SEARCH_PHRASE_LENGTH = MAX_QUERY_LENGTH;
 
+/** Most whitespace-separated tokens accepted in a search phrase. */
+export const MAX_SEARCH_TOKENS = 16;
+
 export class SearchPhraseError extends Error {
   constructor(
     message: string,
@@ -65,9 +68,10 @@ export class SearchPhraseError extends Error {
 /**
  * Normalize and bound a user-supplied search phrase before any database search
  * expression is built from it: trim, collapse runs of whitespace to a single
- * space, then reject empty phrases and phrases longer than
- * {@link MAX_SEARCH_PHRASE_LENGTH} (measured after normalization, so padding
- * cannot push a valid phrase over the limit).
+ * space, then reject empty phrases, phrases longer than
+ * {@link MAX_SEARCH_PHRASE_LENGTH}, and phrases with more than
+ * {@link MAX_SEARCH_TOKENS} tokens. Both limits are measured after
+ * normalization, so padding cannot push a valid phrase over either limit.
  */
 export function normalizeSearchPhrase(raw: unknown): string {
   if (typeof raw !== "string") {
@@ -80,6 +84,12 @@ export function normalizeSearchPhrase(raw: unknown): string {
   if (phrase.length > MAX_SEARCH_PHRASE_LENGTH) {
     throw new SearchPhraseError(
       `search phrase cannot exceed ${MAX_SEARCH_PHRASE_LENGTH} characters`,
+      "QUERY_TOO_LONG"
+    );
+  }
+  if (phrase.split(" ").length > MAX_SEARCH_TOKENS) {
+    throw new SearchPhraseError(
+      `search phrase cannot exceed ${MAX_SEARCH_TOKENS} tokens`,
       "QUERY_TOO_LONG"
     );
   }
