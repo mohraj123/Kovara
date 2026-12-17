@@ -6,10 +6,13 @@ import { Pool } from "pg";
 import {
   handlePostCreated,
   handlePostDeleted,
+  handlePostUpdated,
   validatePostId,
+  validatePostUpdatedEvent,
   MAX_POST_ID,
   createMockPostCreatedEvent,
   createMockPostDeletedEvent,
+  createMockPostUpdatedEvent,
 } from "../post";
 
 // Mock pg Pool
@@ -282,5 +285,56 @@ describe("post identifier validation (BE-029)", () => {
       await handlePostDeleted(mockPool, event, context);
       expect(mockQuery.mock.calls[0][1][1]).toBe("42");
     });
+  });
+});
+describe("handlePostUpdated", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it("updates content only when the event ledger is newer than the stored one", async () => {
+    const { event, context } = createMockPostUpdatedEvent(7n, "GTEST123");
+    mockQuery.mockResolvedValueOnce({ rowCount: 1 });
+
+    await handlePostUpdated(mockPool, event, context);
+
+    const [sql, values] = mockQuery.mock.calls[0];
+    expect(sql).toContain("UPDATE posts");
+    expect(sql).toContain("SET content = $1");
+    expect(sql).toContain("updated_ledger < $4");
+    expect(sql).toContain("deleted_at IS NULL");
+    expect(values).toEqual(["Updated post content", "7", "GTEST123", context.ledgerSeq]);
+  });
+
+  it("treats a replayed update (rowCount 0) as a harmless no-op", async () => {
+    const { event, context } = createMockPostUpdatedEvent(7n, "GTEST123");
+    mockQuery.mockResolvedValueOnce({ rowCount: 0 });
+
+    await expect(handlePostUpdated(mockPool, event, context)).resolves.toBeUndefined();
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it("validates the id and author before touching the database", async () => {
+    const { event, context } = createMockPostUpdatedEvent(7n, "GTEST123");
+
+    await expect(handlePostUpdated(mockPool, { ...event, post_id: 0n }, context)).rejects.toThrow(/Invalid post post_id/);
+    await expect(handlePostUpdated(mockPool, { ...event, author: "  " }, context)).rejects.toThrow(/author/);
+    await expect(handlePostUpdated(mockPool, event, { ...context, ledgerSeq: -1 })).rejects.toThrow(/ledger/);
+
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it("propagates database failures", async () => {
+    const { event, context } = createMockPostUpdatedEvent();
+    mockQuery.mockRejectedValueOnce(new Error("DB error"));
+
+    await expect(handlePostUpdated(mockPool, event, context)).rejects.toThrow("DB error");
+  });
+
+  it("rejects malformed PostUpdated events in validatePostUpdatedEvent", () => {
+    expect(() => validatePostUpdatedEvent(null)).toThrow(/non-null object/);
+    expect(() => validatePostUpdatedEvent({ author: "GTEST123" })).toThrow(/post_id/);
+    expect(() => validatePostUpdatedEvent({ post_id: 1n, author: "" })).toThrow(/author/);
+    expect(() => validatePostUpdatedEvent({ post_id: 1n, author: "GTEST123" })).not.toThrow();
   });
 });
