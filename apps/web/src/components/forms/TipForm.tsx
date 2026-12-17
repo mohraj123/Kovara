@@ -10,7 +10,9 @@
  * surface contract / network errors clearly to the user.
  */
 
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { classifyFailure } from "@/lib/transactionRetry";
+import { useWalletContext } from "@/components/WalletProvider";
 import { FLOW_REWARDS_CONTRACT_ID, STELLAR_NETWORK } from "../../../config";
 import { parseStroops } from "@/lib/amount";
 import { isValidStellarAddress } from "@/lib/validation/stellarAddress";
@@ -181,6 +183,8 @@ function humaniseContractError(err: unknown): string {
 // Component
 // ---------------------------------------------------------------------------
 
+const SLOW_SUBMIT_MS = 15_000;
+
 export default function TipForm({ defaultRecipient = "", onSuccess }: TipFormProps) {
   const [form, setForm] = useState<FormState>({
     recipient: defaultRecipient,
@@ -190,12 +194,18 @@ export default function TipForm({ defaultRecipient = "", onSuccess }: TipFormPro
   const [errors, setErrors] = useState<FormErrors>({});
   const [submitting, setSubmitting] = useState(false);
   const [txHash, setTxHash] = useState<string | null>(null);
+  // Set synchronously, so a double click cannot submit twice.
+  const inFlightRef = useRef(false);
+  const [slow, setSlow] = useState(false);
+  const [outcomeUnknown, setOutcomeUnknown] = useState(false);
+  const { validateNetwork } = useWalletContext();
 
   function handleChange(
     e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>
   ) {
     const { name, value } = e.target;
     setForm((prev) => ({ ...prev, [name]: value }));
+    setOutcomeUnknown(false);
     // Clear the field error on change
     if (errors[name as keyof FormErrors]) {
       setErrors((prev) => ({ ...prev, [name]: undefined }));
@@ -204,6 +214,7 @@ export default function TipForm({ defaultRecipient = "", onSuccess }: TipFormPro
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (inFlightRef.current || outcomeUnknown) return;
     setErrors({});
     setTxHash(null);
 
@@ -214,7 +225,15 @@ export default function TipForm({ defaultRecipient = "", onSuccess }: TipFormPro
       return;
     }
 
+    if (!validateNetwork()) {
+      setErrors({ submit: "Switch your wallet to the correct network before sending a tip." });
+      return;
+    }
+
+    inFlightRef.current = true;
     setSubmitting(true);
+    // A slow request is still in flight: say so, but do not offer a retry.
+    const slowTimer = setTimeout(() => setSlow(true), SLOW_SUBMIT_MS);
     try {
       const result = await submitTipToContract({
         recipient: form.recipient.trim(),
@@ -229,7 +248,11 @@ export default function TipForm({ defaultRecipient = "", onSuccess }: TipFormPro
       onSuccess?.(result.txHash);
     } catch (err) {
       setErrors({ submit: humaniseContractError(err) });
+      setOutcomeUnknown(classifyFailure(err) === "unknown");
     } finally {
+      clearTimeout(slowTimer);
+      setSlow(false);
+      inFlightRef.current = false;
       setSubmitting(false);
     }
   }
@@ -344,6 +367,18 @@ export default function TipForm({ defaultRecipient = "", onSuccess }: TipFormPro
         </div>
       )}
 
+      {slow && (
+        <p role="status" className="text-sm">
+          Still waiting for the network. Do not send this tip again.
+        </p>
+      )}
+      {outcomeUnknown && (
+        <p role="alert" className="text-sm">
+          We could not confirm the result. Check your transaction history before
+          sending another tip; change the form to unlock the button.
+        </p>
+      )}
+
       {/* ---- Success ---- */}
       {txHash && (
         <div
@@ -358,10 +393,10 @@ export default function TipForm({ defaultRecipient = "", onSuccess }: TipFormPro
       {/* ---- Submit button ---- */}
       <button
         type="submit"
-        disabled={submitting}
+        disabled={submitting || outcomeUnknown}
         className="w-full rounded-md bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-400 disabled:cursor-not-allowed disabled:opacity-60"
       >
-        {submitting ? "Submitting…" : "Send Tip"}
+        {submitting ? "Submitting…" : errors.submit && !outcomeUnknown ? "Retry" : "Send Tip"}
       </button>
     </form>
   );

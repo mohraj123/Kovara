@@ -13,6 +13,7 @@ import {
   resolveWalletProvider,
   type WalletProviderKind,
 } from "@/lib/walletProviders";
+import { EXPECTED_NETWORK, isNetworkMismatch } from "@/lib/network";
 
 const LS_KEY = "Kovara_wallet_address";
 const LS_NETWORK_KEY = "Kovara_wallet_network";
@@ -28,6 +29,12 @@ export interface WalletContextValue {
   disconnect: () => void;
   setProvider: (provider: WalletProviderKind) => void;
   error: string | null;
+  /** True when connected to a network other than the app's. Do not sign. */
+  networkMismatch: boolean;
+  /** False when signing must be blocked. */
+  validateNetwork: () => boolean;
+  /** False when `expected` is no longer the connected account. */
+  confirmAccount: (expected: string | null) => Promise<boolean>;
 }
 
 export const WalletContext = createContext<WalletContextValue>({
@@ -40,6 +47,9 @@ export const WalletContext = createContext<WalletContextValue>({
   disconnect: () => {},
   setProvider: () => {},
   error: null,
+  networkMismatch: false,
+  validateNetwork: () => true,
+  confirmAccount: async () => true,
 });
 
 export function useWalletContext(): WalletContextValue {
@@ -217,6 +227,25 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     localStorage.setItem(LS_PROVIDER_KEY, nextProvider);
   }, []);
 
+  const networkMismatch = !!address && isNetworkMismatch(network);
+  const validateNetwork = useCallback(() => !networkMismatch, [networkMismatch]);
+
+  const confirmAccount = useCallback(
+    async (expected: string | null) => {
+      if (!expected) return true;
+      // Cleared by disconnect().
+      if (localStorage.getItem(LS_KEY) !== expected) return false;
+      if (provider !== "freighter") return true;
+      try {
+        const { isConnected, getPublicKey } = await import("@stellar/freighter-api");
+        return (await isConnected()) && (await getPublicKey()) === expected;
+      } catch {
+        return false;
+      }
+    },
+    [provider]
+  );
+
   return (
     <WalletContext.Provider
       value={{
@@ -229,8 +258,21 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         disconnect,
         setProvider,
         error,
+        networkMismatch,
+        validateNetwork,
+        confirmAccount,
       }}
     >
+      {networkMismatch && (
+        <div role="alert" className="bg-yellow-100 px-4 py-2 text-center text-sm text-yellow-900">
+          Your wallet is on {network ?? "an unknown network"} but Kovara uses {EXPECTED_NETWORK}.
+          Switch networks in your wallet, then{" "}
+          <button type="button" className="underline" onClick={() => void connect(provider ?? undefined)}>
+            reconnect
+          </button>
+          . Signing is blocked until then.
+        </div>
+      )}
       {children}
     </WalletContext.Provider>
   );

@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback } from "react";
 import { useWalletContext } from "@/components/WalletProvider";
 import { profileClient } from "@/services/profile-client";
+import { getSupportedWalletProviders } from "@/lib/walletProviders";
 
 // Re-export the context hook as the canonical useWallet for simple consumers
 export { useWalletContext as useWallet } from "@/components/WalletProvider";
@@ -54,7 +55,7 @@ async function fetchXlmBalance(address: string): Promise<string | null> {
  * Fetches profile data from chain/indexer, manages loading/error states, and clears on disconnect.
  */
 export function useOnboardingWallet() {
-  const { address, connected, network, connect: ctxConnect, disconnect: ctxDisconnect } = useWalletContext();
+  const { address, connected, network, networkMismatch, connect: ctxConnect, disconnect: ctxDisconnect } = useWalletContext();
 
   const [state, setState] = useState<WalletState>("loading");
   const [balance, setBalance] = useState<string | null>(null);
@@ -149,5 +150,6 @@ export function useOnboardingWallet() {
     disconnect,
     markProfileCreated,
     refresh: detectState,
+    networkMismatch,
   };
 }
