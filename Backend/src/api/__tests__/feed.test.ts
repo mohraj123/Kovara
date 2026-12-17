@@ -155,3 +155,31 @@ describe("activity pagination cursors (#1043)", () => {
     expect(list).not.toHaveBeenCalled();
   });
 });
+
+describe("contributor activity includes tips and likes", () => {
+  it("counts every source and shapes post-based entries", async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({ rows: [{ total: "1" }] })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: "tip:abc",
+            kind: "tip",
+            occurred_at: "2026-01-01T00:00:00Z",
+            submission_id: null,
+            post_id: "4",
+            details: { amount: "10" },
+          },
+        ],
+      });
+    const feed = new PostgresActivityFeed({ query } as never);
+
+    const page = await feed.list("GABC", 10, 0);
+
+    expect(query.mock.calls[0][0]).toContain("FROM tips");
+    expect(query.mock.calls[0][0]).toContain("FROM likes");
+    expect(page.activities[0]).toMatchObject({ kind: "tip", postId: "4" });
+    expect(page.activities[0]).not.toHaveProperty("submissionId");
+  });
+});
