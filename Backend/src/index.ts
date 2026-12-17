@@ -549,8 +549,11 @@ async function dispatchEvent(
 
   switch (eventType) {
     case "profile_set":
-      await (await import("./handlers/profile")).handleProfileSet(db, event as never);
+    {
+      const { handleProfileSet, PostgresProfileHistory } = await import("./handlers/profile");
+      await handleProfileSet(db, event as never, new PostgresProfileHistory(pgPool));
       break;
+    }
     case "post_created":
       await (await import("./handlers/post")).handlePostCreated(pgPool, event as never, context);
       break;

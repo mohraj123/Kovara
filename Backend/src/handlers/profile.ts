@@ -1,3 +1,4 @@
+import type { Pool } from "pg";
 import { Database } from "../db";
 import { logger } from "../logger";
 
@@ -41,6 +42,31 @@ export function validateProfileEvent(event: unknown): asserts event is ProfileSe
   }
 }
 
+export interface ProfileChange {
+  address: string;
+  ledger: number;
+  username: string;
+  creator_token: string;
+}
+
+export interface ProfileHistory {
+  append(change: ProfileChange): Promise<void>;
+}
+
+/** Insert-only; a duplicate (address, ledger) is ignored. */
+export class PostgresProfileHistory implements ProfileHistory {
+  constructor(private readonly pool: Pool) {}
+
+  async append(change: ProfileChange): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO profile_history (address, ledger, username, creator_token)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (address, ledger) DO NOTHING`,
+      [change.address, change.ledger, change.username, change.creator_token]
+    );
+  }
+}
+
 /**
  * Handle a ProfileSet event emitted by the Kovara contract.
  *
@@ -66,7 +92,11 @@ export function validateProfileEvent(event: unknown): asserts event is ProfileSe
  *
  * If no profile exists, the first event is applied unconditionally.
  */
-export async function handleProfileSet(db: Database, event: ProfileSetInput): Promise<void> {
+export async function handleProfileSet(
+  db: Database,
+  event: ProfileSetInput,
+  history?: ProfileHistory
+): Promise<void> {
   if (!event.user) {
     throw new Error("ProfileSet event missing required field: user");
   }
@@ -111,10 +141,14 @@ export async function handleProfileSet(db: Database, event: ProfileSetInput): Pr
     throw new Error("ProfileSet event missing required field: username");
   }
 
-  await db.upsertProfile({
+  const profile = {
     address,
     username: finalUsername,
     creator_token: creatorToken ?? existing?.creator_token ?? "",
-    updated_ledger: event.ledger,
-  });
+  };
+
+  // Recorded first: if the upsert fails, the retry finds the history row and
+  // skips it, so no change is lost or duplicated.
+  await history?.append({ ...profile, ledger: event.ledger });
+  await db.upsertProfile({ ...profile, updated_ledger: event.ledger });
 }
