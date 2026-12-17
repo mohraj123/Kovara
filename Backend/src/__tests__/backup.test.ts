@@ -13,9 +13,13 @@ import {
   BackupManifest,
   MANIFEST_VERSION,
   buildManifest,
+  decryptBackupDump,
+  encryptBackupDump,
+  parseEncryptionMetadata,
   parseManifest,
   sha256,
   validateRestore,
+  verifyBackup,
   verifyManifest,
 } from "../backup/backup";
 
@@ -97,6 +101,143 @@ describe("verifyManifest", () => {
 
     expect(result.ok).toBe(false);
     expect(result.failures.map((f) => f.check)).toContain("manifest_version");
+  });
+});
+
+describe("backup encryption", () => {
+  const KEY = "test-backup-encryption-key";
+  const OTHER_KEY = "different-backup-encryption-key";
+
+  function encryptedBackup(key = KEY) {
+    const { data, encryption } = encryptBackupDump(DUMP, key);
+    const built = buildManifest({
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      database: "Kovara",
+      format: "custom",
+      dump: DUMP,
+      tables: [
+        { table: "posts", rows: 3 },
+        { table: "profiles", rows: 2 },
+      ],
+      encryption,
+    });
+    return { data, encryption, manifest: built };
+  }
+
+  it("encrypts and decrypts a dump with the same external key", () => {
+    const { data, encryption } = encryptBackupDump(DUMP, KEY);
+
+    expect(data.equals(DUMP)).toBe(false);
+    expect(encryption).toMatchObject({ algorithm: "aes-256-gcm", kdf: "scrypt" });
+    expect(decryptBackupDump(data, encryption, KEY).equals(DUMP)).toBe(true);
+  });
+
+  it("supports explicitly labelled hex: and base64: keys", () => {
+    const raw = Buffer.alloc(32, 7);
+    const hexKey = `hex:${raw.toString("hex")}`;
+    const base64Key = `base64:${raw.toString("base64")}`;
+
+    const fromHex = encryptBackupDump(DUMP, hexKey);
+    const fromBase64 = encryptBackupDump(DUMP, base64Key);
+
+    expect(decryptBackupDump(fromHex.data, fromHex.encryption, hexKey).equals(DUMP)).toBe(true);
+    expect(decryptBackupDump(fromBase64.data, fromBase64.encryption, base64Key).equals(DUMP)).toBe(true);
+  });
+
+  it("rejects decryption with a different key", () => {
+    const { data, encryption } = encryptBackupDump(DUMP, KEY);
+
+    expect(() => decryptBackupDump(data, encryption, OTHER_KEY)).toThrow(/decrypt/i);
+  });
+
+  it("rejects a tampered ciphertext or authentication tag", () => {
+    const { data, encryption } = encryptBackupDump(DUMP, KEY);
+    const tampered = Buffer.from(data);
+    tampered[0] ^= 0xff;
+
+    expect(() => decryptBackupDump(tampered, encryption, KEY)).toThrow(/corrupted|decrypt/i);
+    expect(() =>
+      decryptBackupDump(data, { ...encryption, authTag: Buffer.alloc(16).toString("base64") }, KEY)
+    ).toThrow(/corrupted|decrypt/i);
+  });
+
+  it("records encryption metadata in the manifest and verifies with the key", () => {
+    const { data, manifest: encrypted } = encryptedBackup();
+
+    expect(encrypted.encryption).toMatchObject({ algorithm: "aes-256-gcm", kdf: "scrypt" });
+    expect(encrypted.sha256).toBe(sha256(DUMP));
+    expect(encrypted.bytes).toBe(DUMP.length);
+
+    const result = verifyBackup(encrypted, data, KEY);
+    expect(result.ok).toBe(true);
+    expect(result.dump?.equals(DUMP)).toBe(true);
+    expect(verifyManifest(encrypted, data, KEY)).toEqual({ ok: true, failures: [] });
+  });
+
+  it("reports a missing decryption key instead of a corrupt backup", () => {
+    const { data, manifest: encrypted } = encryptedBackup();
+
+    const result = verifyBackup(encrypted, data);
+
+    expect(result.ok).toBe(false);
+    expect(result.failures.map((f) => f.check)).toEqual(["encryption_key"]);
+    expect(result.failures[0].detail).toContain("BACKUP_ENCRYPTION_KEY");
+    expect(result.dump).toBeUndefined();
+  });
+
+  it("reports a wrong key as a decryption failure", () => {
+    const { data, manifest: encrypted } = encryptedBackup();
+
+    const result = verifyBackup(encrypted, data, OTHER_KEY);
+
+    expect(result.ok).toBe(false);
+    expect(result.failures.map((f) => f.check)).toEqual(["decryption"]);
+    expect(result.dump).toBeUndefined();
+  });
+
+  it("does not verify a tampered encrypted dump even with the right key", () => {
+    const { data, manifest: encrypted } = encryptedBackup();
+    const tampered = Buffer.from(data);
+    tampered[tampered.length - 1] ^= 0xff;
+
+    const result = verifyBackup(encrypted, tampered, KEY);
+
+    expect(result.ok).toBe(false);
+    expect(result.failures.map((f) => f.check)).toContain("decryption");
+  });
+
+  it("round-trips encryption metadata through parseManifest", () => {
+    const { manifest: encrypted } = encryptedBackup();
+
+    const parsed = parseManifest(JSON.stringify(encrypted));
+
+    expect(parsed).toEqual(encrypted);
+    expect(parsed.encryption).toEqual(encrypted.encryption);
+  });
+
+  it("rejects malformed encryption metadata", () => {
+    expect(() => parseEncryptionMetadata(null)).toThrow(/object/);
+    expect(() =>
+      parseEncryptionMetadata({ algorithm: "aes-128-cbc", kdf: "scrypt" })
+    ).toThrow(/algorithm/);
+    expect(() =>
+      parseEncryptionMetadata({
+        algorithm: "aes-256-gcm",
+        kdf: "scrypt",
+        salt: "not base64!",
+        iv: Buffer.alloc(12).toString("base64"),
+        authTag: Buffer.alloc(16).toString("base64"),
+      })
+    ).toThrow(/salt/);
+    expect(() =>
+      parseEncryptionMetadata({
+        algorithm: "aes-256-gcm",
+        kdf: "argon2",
+        salt: Buffer.alloc(16).toString("base64"),
+        iv: Buffer.alloc(12).toString("base64"),
+        authTag: Buffer.alloc(16).toString("base64"),
+      })
+    ).toThrow(/kdf/);
   });
 });
 

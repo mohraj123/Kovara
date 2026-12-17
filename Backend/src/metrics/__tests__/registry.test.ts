@@ -1,4 +1,12 @@
 import { MetricDefinition, MetricsRegistry } from "../registry";
+import {
+  INGEST_METRIC_DEFINITIONS,
+  ingestionSourceLabel,
+  recordEventProcessed,
+  recordSourceFetch,
+  recordSourceProgress,
+  registerIngestMetrics,
+} from "../../stream";
 
 const DEFS: MetricDefinition[] = [
   { name: "requests_total", type: "counter", help: "requests", labelNames: ["method", "route"] },
@@ -160,5 +168,87 @@ describe("MetricsRegistry / reset and determinism", () => {
     const first = r.snapshot().counters.map((c) => `${c.labels.method}${c.labels.route}`);
     const second = r.snapshot().counters.map((c) => `${c.labels.method}${c.labels.route}`);
     expect(first).toEqual(second);
+  });
+});
+
+describe("MetricsRegistry / event ingestion source and lag metrics (BE-36)", () => {
+  function ingestRegistry(): MetricsRegistry {
+    return new MetricsRegistry(INGEST_METRIC_DEFINITIONS);
+  }
+
+  function gaugeValue(r: MetricsRegistry, name: string): number | undefined {
+    return r.snapshot().gauges.find((g) => g.name === name)?.value;
+  }
+
+  it("distinguishes an idle stream from a lagging stream", () => {
+    const source = "rpc.example";
+
+    // Idle: the source is reachable and the processed ledger equals the source head.
+    const idle = ingestRegistry();
+    recordSourceFetch(idle, source, "success", 10_000);
+    recordSourceProgress(idle, source, 500, 500);
+
+    // Lagging: the processed ledger is behind the source head.
+    const lagging = ingestRegistry();
+    recordSourceFetch(lagging, source, "success", 10_000);
+    recordSourceProgress(lagging, source, 500, 450);
+
+    expect(gaugeValue(idle, "ingest_source_up")).toBe(1);
+    expect(gaugeValue(idle, "ingest_lag_ledgers")).toBe(0);
+    expect(gaugeValue(lagging, "ingest_source_up")).toBe(1);
+    expect(gaugeValue(lagging, "ingest_lag_ledgers")).toBe(50);
+    expect(gaugeValue(lagging, "ingest_source_latest_ledger")).toBe(500);
+    expect(gaugeValue(lagging, "ingest_processed_ledger")).toBe(450);
+  });
+
+  it("tracks source failures and last successful fetch time", () => {
+    const source = "rpc.example";
+    const r = ingestRegistry();
+
+    recordSourceFetch(r, source, "success", 2_500);
+    expect(gaugeValue(r, "ingest_source_last_success_timestamp_seconds")).toBe(2);
+
+    recordSourceFetch(r, source, "error", 9_000);
+    expect(gaugeValue(r, "ingest_source_up")).toBe(0);
+    // A failed fetch must not overwrite the last success time.
+    expect(gaugeValue(r, "ingest_source_last_success_timestamp_seconds")).toBe(2);
+
+    const outcomes = r
+      .snapshot()
+      .counters.filter((c) => c.name === "ingest_source_requests_total")
+      .map((c) => `${c.labels.outcome}=${c.value}`)
+      .sort();
+    expect(outcomes).toEqual(["error=1", "success=1"]);
+  });
+
+  it("clamps lag at zero when the source reports an older ledger", () => {
+    const r = ingestRegistry();
+    recordSourceProgress(r, "rpc.example", 400, 500);
+    expect(gaugeValue(r, "ingest_lag_ledgers")).toBe(0);
+  });
+
+  it("records processed event timestamps", () => {
+    const r = ingestRegistry();
+    recordEventProcessed(r, "rpc.example", 12_345);
+    expect(gaugeValue(r, "ingest_last_event_timestamp_seconds")).toBe(12);
+  });
+
+  it("uses a bounded source label derived from the RPC host", () => {
+    expect(ingestionSourceLabel("https://rpc.example/path?key=secret")).toBe("rpc.example");
+    expect(ingestionSourceLabel("https://rpc.example:8443/path")).toBe("rpc.example:8443");
+    expect(ingestionSourceLabel("not a url")).toBe("unknown");
+  });
+
+  it("exposes ingestion metrics in Prometheus exposition", () => {
+    const r = ingestRegistry();
+    registerIngestMetrics(r);
+    recordSourceFetch(r, "rpc.example", "success", 5_000);
+    recordSourceProgress(r, "rpc.example", 100, 90);
+
+    const text = r.toPrometheus();
+    expect(text).toContain("# TYPE ingest_source_up gauge");
+    expect(text).toContain("# TYPE ingest_lag_ledgers gauge");
+    expect(text).toContain('ingest_lag_ledgers{source="rpc.example"} 10');
+    expect(text).toContain('ingest_source_requests_total{outcome="success",source="rpc.example"} 1');
   });
 });

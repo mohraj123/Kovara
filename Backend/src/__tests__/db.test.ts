@@ -1,6 +1,6 @@
 import { Pool } from "pg";
 import { ResponseCache } from "../cache/response-cache";
-import { PostgresDatabase } from "../db";
+import { PostgresDatabase, createShutdownHandler } from "../db";
 
 describe("ResponseCache capacity", () => {
   it("evicts fully expired entries before live entries when over capacity", async () => {
@@ -28,6 +28,110 @@ describe("ResponseCache capacity", () => {
     } finally {
       now.mockRestore();
     }
+  });
+});
+
+describe("createShutdownHandler (graceful pool shutdown)", () => {
+  it("closes the server and pool exactly once across repeated signals", async () => {
+    const events: string[] = [];
+    const pool = { end: jest.fn(async () => { events.push("pool"); }) };
+    const server = {
+      close: jest.fn((callback: (err?: Error) => void) => {
+        events.push("server");
+        callback();
+      }),
+    };
+    const onShutdown = jest.fn(() => { events.push("abort"); });
+    const onComplete = jest.fn(() => { events.push("complete"); });
+    const shutdown = createShutdownHandler({
+      pool,
+      server,
+      onShutdown,
+      onComplete,
+      serverCloseTimeoutMs: 1000,
+    });
+
+    await Promise.all([shutdown("SIGTERM"), shutdown("SIGINT"), shutdown("SIGTERM")]);
+
+    expect(server.close).toHaveBeenCalledTimes(1);
+    expect(pool.end).toHaveBeenCalledTimes(1);
+    expect(onShutdown).toHaveBeenCalledTimes(1);
+    expect(onShutdown).toHaveBeenCalledWith("SIGTERM");
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(["abort", "server", "pool", "complete"]);
+  });
+
+  it("returns the in-flight promise to later callers", async () => {
+    let releaseClose!: () => void;
+    const server = {
+      close: jest.fn((callback: (err?: Error) => void) => {
+        releaseClose = () => callback();
+      }),
+    };
+    const pool = { end: jest.fn(async () => {}) };
+    const shutdown = createShutdownHandler({ pool, server, serverCloseTimeoutMs: 1000 });
+
+    const first = shutdown("SIGTERM");
+    const second = shutdown("SIGINT");
+    expect(second).toBe(first);
+
+    await Promise.resolve();
+    releaseClose();
+    await Promise.all([first, second]);
+    expect(pool.end).toHaveBeenCalledTimes(1);
+  });
+
+  it("forces connections closed when the server does not drain before the timeout", async () => {
+    const pool = { end: jest.fn(async () => {}) };
+    const server = {
+      close: jest.fn(),
+      closeAllConnections: jest.fn(),
+    };
+    const shutdown = createShutdownHandler({ pool, server, serverCloseTimeoutMs: 10 });
+
+    await shutdown("SIGTERM");
+
+    expect(server.closeAllConnections).toHaveBeenCalledTimes(1);
+    expect(pool.end).toHaveBeenCalledTimes(1);
+  });
+
+  it("still ends the pool and completes when the server close or pool end fails", async () => {
+    const errors: unknown[] = [];
+    const pool = { end: jest.fn(async () => { throw new Error("pool end failed"); }) };
+    const server = {
+      close: jest.fn(() => {
+        throw new Error("server close failed");
+      }),
+    };
+    const onComplete = jest.fn();
+    const shutdown = createShutdownHandler({
+      pool,
+      server,
+      onComplete,
+      onError: (err) => { errors.push(err); },
+      serverCloseTimeoutMs: 1000,
+    });
+
+    await expect(shutdown("SIGTERM")).resolves.toBeUndefined();
+
+    expect(pool.end).toHaveBeenCalledTimes(1);
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(errors).toHaveLength(2);
+  });
+
+  it("still closes resources when the pre-shutdown hook throws", async () => {
+    const errors: unknown[] = [];
+    const pool = { end: jest.fn(async () => {}) };
+    const shutdown = createShutdownHandler({
+      pool,
+      onShutdown: () => { throw new Error("abort failed"); },
+      onError: (err) => { errors.push(err); },
+    });
+
+    await shutdown("SIGTERM");
+
+    expect(pool.end).toHaveBeenCalledTimes(1);
+    expect(errors).toHaveLength(1);
   });
 });
 

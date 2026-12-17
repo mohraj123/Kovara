@@ -200,6 +200,27 @@ export async function handleUnlike(pool: Pool, event: UnlikePostEvent): Promise<
   }
 }
 
+/**
+ * Detect and correct posts whose stored `like_count` differs from the number of
+ * like rows. The count is recomputed, never incremented, so running this twice
+ * (or alongside handlers) cannot double-count. Returns the corrected post ids.
+ */
+export async function reconcileLikeCounts(pool: Pool): Promise<string[]> {
+  const result = await pool.query(`
+    UPDATE posts
+    SET like_count = (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id)
+    WHERE deleted_at IS NULL
+      AND like_count IS DISTINCT FROM
+          (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id)
+    RETURNING id
+  `);
+  const corrected = result.rows.map((row) => String((row as { id: unknown }).id));
+  if (corrected.length > 0) {
+    logger.warn(`Corrected like_count drift on ${corrected.length} post(s)`);
+  }
+  return corrected;
+}
+
 export function createMockLikeEvent(
   user: string = "GXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
   post_id: bigint = 1n

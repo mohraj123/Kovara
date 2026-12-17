@@ -143,6 +143,9 @@ paths:
         - $ref: "#/components/parameters/address"
         - $ref: "#/components/parameters/limit"
         - $ref: "#/components/parameters/offset"
+        - { name: kind, in: query, required: false, schema: { type: string, enum: [submission, vote] } }
+        - { name: from, in: query, required: false, schema: { type: string, format: date-time }, description: Inclusive lower bound. }
+        - { name: to, in: query, required: false, schema: { type: string, format: date-time }, description: Inclusive upper bound. }
       responses:
         "200":
           description: Paginated activity timeline containing submissions and verification votes
@@ -162,6 +165,8 @@ components:
       schema:
         type: string
       description: Stellar account address (G…).
+    # Paginated routes reject, with 400: limit below 1, non-integer or above 100
+    # (LIMIT_EXCEEDED), and negative or non-integer offset.
     limit:
       name: limit
       in: query
@@ -296,28 +301,26 @@ components:
       type: object
       required: [address, activities, limit, offset, total, hasMore]
       properties:
-        address:
-          type: string
+        address: { type: string }
         activities:
           type: array
           items:
             type: object
-            required: [id, kind, occurredAt, submissionId, details]
+            required: [id, kind, occurredAt, details]
             properties:
               id: { type: string }
-              kind: { type: string, enum: [submission, vote] }
+              kind: { type: string, enum: [submission, vote, tip, like] }
               occurredAt: { type: string, format: date-time }
-              submissionId: { type: string }
-              details: { type: object, additionalProperties: { type: string } }
+              submissionId: { type: string, description: Present for submission and vote. }
+              postId: { type: string, description: Present for tip and like. }
+              details:
+                type: object
+                additionalProperties: { type: string }
         limit: { type: integer }
         offset: { type: integer }
         total: { type: integer }
         hasMore: { type: boolean }
-          description: Minimum number of admin signatures required for withdrawal.
-        created_ledger:
-          type: integer
-        updated_ledger:
-          type: integer
+        nextCursor: { type: string, description: Present only when hasMore is true. }
 
     Error:
       type: object

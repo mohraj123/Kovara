@@ -78,6 +78,114 @@ export function createPool(
   });
 }
 
+/** Minimal pool surface needed for graceful shutdown, also easy to mock in tests. */
+export interface ClosablePool {
+  end(): Promise<void>;
+}
+
+/** Minimal HTTP server surface needed for graceful shutdown. */
+export interface ClosableServer {
+  close(callback: (err?: Error) => void): void;
+  closeAllConnections?: () => void;
+}
+
+export interface ShutdownOptions {
+  pool: ClosablePool;
+  server?: ClosableServer;
+  /** Called once before resources close, e.g. to abort a stream and stop timers. */
+  onShutdown?: (signal: string) => void | Promise<void>;
+  /** Called once after server and pool cleanup finishes (even if one failed). */
+  onComplete?: (signal: string) => void | Promise<void>;
+  /** Called for cleanup errors; shutdown still closes the remaining resources. */
+  onError?: (error: unknown, signal: string) => void;
+  /** How long to wait for the HTTP server to drain before forcing connections closed. */
+  serverCloseTimeoutMs?: number;
+}
+
+export type ShutdownHandler = (signal?: string) => Promise<void>;
+
+const DEFAULT_SERVER_CLOSE_TIMEOUT_MS = 10_000;
+
+/** Close an HTTP server, forcing remaining connections after `timeoutMs`. */
+function closeServer(server: ClosableServer, timeoutMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      try {
+        server.closeAllConnections?.();
+      } catch {
+        // A server that cannot force-close connections still falls through to
+        // resolve so the database pool is not left open forever.
+      }
+      finish();
+    }, timeoutMs);
+    timer.unref?.();
+
+    try {
+      server.close(() => finish());
+    } catch (err) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    }
+  });
+}
+
+/**
+ * Build an idempotent graceful-shutdown handler.
+ *
+ * The first call (normally from SIGTERM or SIGINT) runs cleanup. Repeated or
+ * concurrent calls return the same promise, so the HTTP server is closed once,
+ * `pool.end()` is called once, and finalisation callbacks never fire twice. A
+ * failure in one cleanup step is reported through `onError` and does not stop
+ * the remaining resources from closing.
+ */
+export function createShutdownHandler(options: ShutdownOptions): ShutdownHandler {
+  let shutdownPromise: Promise<void> | null = null;
+  const timeoutMs = options.serverCloseTimeoutMs ?? DEFAULT_SERVER_CLOSE_TIMEOUT_MS;
+
+  return (signal = "manual"): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+
+    shutdownPromise = (async () => {
+      try {
+        await options.onShutdown?.(signal);
+      } catch (err) {
+        options.onError?.(err, signal);
+      }
+
+      if (options.server) {
+        try {
+          await closeServer(options.server, timeoutMs);
+        } catch (err) {
+          options.onError?.(err, signal);
+        }
+      }
+
+      try {
+        await options.pool.end();
+      } catch (err) {
+        options.onError?.(err, signal);
+      }
+
+      try {
+        await options.onComplete?.(signal);
+      } catch (err) {
+        options.onError?.(err, signal);
+      }
+    })();
+
+    return shutdownPromise;
+  };
+}
+
 // BA-028: Convert a value to bigint without silently losing precision.
 //
 // PostgreSQL BIGINT holds integers up to 2^63-1, but a JavaScript `number`
