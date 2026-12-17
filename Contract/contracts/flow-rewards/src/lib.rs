@@ -17,6 +17,12 @@ pub const MAX_BATCH: u32 = 20;
 pub const MAX_GRANT_HISTORY: u32 = 100;
 pub const MAX_ARCHIVE_BATCH: u32 = 20;
 pub const MAX_HISTORY_PAGE_SIZE: u32 = 50;
+pub const SCHEMA_VERSION: u32 = 1;
+
+pub const REVOCATION_REASON_UNSPECIFIED: u32 = 0;
+pub const REVOCATION_REASON_FRAUDULENT_GRANT: u32 = 1;
+pub const REVOCATION_REASON_POLICY_VIOLATION: u32 = 2;
+pub const REVOCATION_REASON_ADMINISTRATIVE_CORRECTION: u32 = 3;
 
 const HISTORY_TTL_THRESHOLD: u32 = 100;
 const HISTORY_TTL_EXTEND_TO: u32 = 500_000;
@@ -48,6 +54,9 @@ pub enum Error {
     /// A partial reversal is larger than the grant's remaining unclaimed,
     /// unrevoked balance.
     ReversalExceedsGrant = 19,
+    UnsupportedSchemaVersion = 20,
+    InvalidRevocationReason = 21,
+    InvalidStorageLayout = 22,
 }
 
 #[contracttype]
@@ -73,6 +82,11 @@ pub enum DataKey {
     LastGrantId,
     ArchivedTotals,
     Paused,
+    Pauser,
+    PendingPauser,
+    RevocationReasons(u64),
+    LegacyTimestamp(u64),
+    SchemaVersion,
 }
 
 #[contracttype]
@@ -85,6 +99,16 @@ pub struct GrantRecord {
     pub revoked: i128,
     /// Ledger timestamp at the moment the grant was recorded.
     pub granted_at: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LegacyGrantRecord {
+    pub recipient: Address,
+    pub asset: Address,
+    pub amount: i128,
+    pub claimed: i128,
+    pub revoked: i128,
 }
 
 #[contracttype]
@@ -231,7 +255,7 @@ impl FlowRewards {
     /// Pause new reward grants. Existing balances and totals are unchanged.
     pub fn pause_grants(env: Env, admin: Address) -> Result<(), Error> {
         admin.require_auth();
-        Self::require_active_admin(&env, &admin)?;
+        Self::require_active_pauser(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &true);
         extend_instance_ttl(&env);
         env.events().publish(
@@ -244,7 +268,7 @@ impl FlowRewards {
     /// Resume reward grants. Pausing has no effect on lifetime totals.
     pub fn resume_grants(env: Env, admin: Address) -> Result<(), Error> {
         admin.require_auth();
-        Self::require_active_admin(&env, &admin)?;
+        Self::require_active_pauser(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &false);
         extend_instance_ttl(&env);
         env.events().publish(
@@ -325,6 +349,101 @@ impl FlowRewards {
         env.storage().instance().get(&DataKey::Admin)
     }
 
+    pub fn propose_pauser(
+        env: Env,
+        admin: Address,
+        new_pauser: Address,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        Self::require_active_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::PendingPauser, &new_pauser);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn accept_pauser(env: Env, new_pauser: Address) -> Result<(), Error> {
+        new_pauser.require_auth();
+        let pending: Option<Address> = env.storage().instance().get(&DataKey::PendingPauser);
+        match pending {
+            Some(pending) if pending == new_pauser => {
+                env.storage().instance().set(&DataKey::Pauser, &new_pauser);
+                env.storage().instance().remove(&DataKey::PendingPauser);
+                extend_instance_ttl(&env);
+                env.events().publish(
+                    (symbol_short!("pauser"), symbol_short!("changed")),
+                    new_pauser,
+                );
+                Ok(())
+            }
+            _ => Err(Error::Unauthorized),
+        }
+    }
+
+    pub fn pauser(env: Env) -> Option<Address> {
+        extend_instance_ttl(&env);
+        env.storage().instance().get(&DataKey::Pauser)
+    }
+
+    pub fn pending_pauser(env: Env) -> Option<Address> {
+        extend_instance_ttl(&env);
+        env.storage().instance().get(&DataKey::PendingPauser)
+    }
+
+    pub fn schema_version(env: Env) -> Option<u32> {
+        env.storage().instance().get(&DataKey::SchemaVersion)
+    }
+
+    pub fn expected_schema_version() -> u32 {
+        SCHEMA_VERSION
+    }
+
+    /// Migrate existing storage to the current schema.
+    ///
+    /// Unversioned deployments may contain either five-field grant records
+    /// (without timestamps) or the current timestamped records. Old records
+    /// are upgraded with an unknown timestamp; timestamped records are kept.
+    pub fn migrate(env: Env, admin: Address) -> Result<(), Error> {
+        admin.require_auth();
+        Self::require_active_admin(&env, &admin)?;
+
+        match env.storage().instance().get::<_, u32>(&DataKey::SchemaVersion) {
+            Some(version) if version == SCHEMA_VERSION => return Ok(()),
+            Some(_) => return Err(Error::UnsupportedSchemaVersion),
+            None => {}
+        }
+
+        for grant_id in grant_ids(&env).iter() {
+            let key = DataKey::GrantRecord(grant_id);
+            match env.storage().persistent().try_get::<_, GrantRecord>(&key) {
+                Ok(Some(_)) | Ok(None) => {}
+                Err(_) => {
+                    let legacy = env
+                        .storage()
+                        .persistent()
+                        .try_get::<_, LegacyGrantRecord>(&key)
+                        .map_err(|_| Error::InvalidStorageLayout)?
+                        .ok_or(Error::InvalidStorageLayout)?;
+                    env.storage().persistent().set(&key, &GrantRecord {
+                        recipient: legacy.recipient,
+                        asset: legacy.asset,
+                        amount: legacy.amount,
+                        claimed: legacy.claimed,
+                        revoked: legacy.revoked,
+                        granted_at: 0,
+                    });
+                    let timestamp_key = DataKey::LegacyTimestamp(grant_id);
+                    env.storage().persistent().set(&timestamp_key, &true);
+                    extend_history_ttl(&env, &key);
+                    extend_history_ttl(&env, &timestamp_key);
+                }
+            }
+        }
+
+        env.storage().instance().set(&DataKey::SchemaVersion, &SCHEMA_VERSION);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
     pub fn archive_history(env: Env, limit: u32) -> Result<u32, Error> {
         if limit == 0 || limit > MAX_ARCHIVE_BATCH { return Err(Error::InvalidArchiveLimit); }
         extend_instance_ttl(&env);
@@ -350,6 +469,9 @@ impl FlowRewards {
                     env.storage().persistent().remove(&key);
                     env.storage().persistent().remove(&DataKey::GrantId(grant_id));
                     env.storage().persistent().remove(&DataKey::GrantRole(grant_id));
+                    env.storage()
+                        .persistent()
+                        .remove(&DataKey::LegacyTimestamp(grant_id));
                     archived += 1;
                 }
                 Some(_) => retained.push_back(grant_id),
@@ -396,6 +518,32 @@ impl FlowRewards {
     }
 
     pub fn revoke(env: Env, admin: Address, grant_id: u64) -> Result<i128, Error> {
+        Self::revoke_with_code(env, admin, grant_id, REVOCATION_REASON_UNSPECIFIED)
+    }
+
+    pub fn revoke_with_reason(
+        env: Env,
+        admin: Address,
+        grant_id: u64,
+        reason_code: u32,
+    ) -> Result<i128, Error> {
+        if !matches!(
+            reason_code,
+            REVOCATION_REASON_FRAUDULENT_GRANT
+                | REVOCATION_REASON_POLICY_VIOLATION
+                | REVOCATION_REASON_ADMINISTRATIVE_CORRECTION
+        ) {
+            return Err(Error::InvalidRevocationReason);
+        }
+        Self::revoke_with_code(env, admin, grant_id, reason_code)
+    }
+
+    fn revoke_with_code(
+        env: Env,
+        admin: Address,
+        grant_id: u64,
+        reason_code: u32,
+    ) -> Result<i128, Error> {
         admin.require_auth();
         Self::require_admin_if_configured(&env, &admin)?;
         extend_instance_ttl(&env);
@@ -440,6 +588,12 @@ impl FlowRewards {
         let updated_funds = available.checked_add(reclaimable).ok_or(Error::ArithmeticOverflow)?;
         funds.set(record.asset.clone(), updated_funds);
         record.revoked = record.revoked.checked_add(reclaimable).ok_or(Error::ArithmeticOverflow)?;
+        let mut reasons: Vec<(u32, i128)> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RevocationReasons(grant_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        reasons.push_back((reason_code, reclaimable));
 
         env.storage().instance().set(&DataKey::Granted, &granted);
         if let Some(by_role) = role_totals {
@@ -447,7 +601,11 @@ impl FlowRewards {
         }
         env.storage().instance().set(&DataKey::Treasury, &funds);
         env.storage().persistent().set(&key, &record);
+        env.storage()
+            .persistent()
+            .set(&DataKey::RevocationReasons(grant_id), &reasons);
         extend_history_ttl(&env, &key);
+        extend_history_ttl(&env, &DataKey::RevocationReasons(grant_id));
         Ok(reclaimable)
     }
 
@@ -606,8 +764,22 @@ impl FlowRewards {
     /// Ledger timestamp recorded when `grant_id` was created, or `None` if the
     /// record does not exist (never granted or archived).
     pub fn grant_timestamp(env: Env, grant_id: u64) -> Option<u64> {
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::LegacyTimestamp(grant_id))
+        {
+            return None;
+        }
         let record: Option<GrantRecord> = env.storage().persistent().get(&DataKey::GrantRecord(grant_id));
         record.map(|r| r.granted_at)
+    }
+
+    pub fn revocation_reasons(env: Env, grant_id: u64) -> Vec<(u32, i128)> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::RevocationReasons(grant_id))
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     pub fn reward_history(env: Env, recipient: Address, offset: u32, limit: u32) -> Result<Vec<GrantRecord>, Error> {
@@ -636,6 +808,15 @@ impl FlowRewards {
     fn require_active_admin(env: &Env, caller: &Address) -> Result<(), Error> {
         let current: Option<Address> = env.storage().instance().get(&DataKey::Admin);
         match current { Some(admin) if admin == *caller => Ok(()), _ => Err(Error::Unauthorized) }
+    }
+
+    fn require_active_pauser(env: &Env, caller: &Address) -> Result<(), Error> {
+        let current: Option<Address> = env.storage().instance().get(&DataKey::Pauser);
+        match current {
+            Some(pauser) if pauser == *caller => Ok(()),
+            Some(_) => Err(Error::Unauthorized),
+            None => Self::require_active_admin(env, caller),
+        }
     }
 
     fn require_admin_if_configured(env: &Env, caller: &Address) -> Result<(), Error> {
@@ -752,6 +933,9 @@ impl FlowRewards {
                     env.storage().persistent().remove(&key);
                     env.storage().persistent().remove(&DataKey::GrantId(grant_id));
                     env.storage().persistent().remove(&DataKey::GrantRole(grant_id));
+                    env.storage()
+                        .persistent()
+                        .remove(&DataKey::LegacyTimestamp(grant_id));
                     archived = true;
                 } else {
                     retained.push_back(grant_id);
