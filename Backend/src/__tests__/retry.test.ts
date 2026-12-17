@@ -221,3 +221,27 @@ describe("Retry-After handling", () => {
     expect(sleep).toHaveBeenCalledWith(5000);
   });
 });
+
+describe("retry outcome visibility", () => {
+  const { withRetry: run, getRetryOutcomes } = require("../retry");
+  const noSleep = async () => {};
+
+  it("counts a recovery and logs no payload", async () => {
+    const log = { warn: jest.fn(), error: jest.fn() };
+    const fn = jest
+      .fn()
+      .mockRejectedValueOnce(Object.assign(new Error("secret-payload"), { status: 503 }))
+      .mockResolvedValue("ok");
+
+    await run(fn, { operationLabel: "vis-test", eventId: "e1", log, sleep: noSleep });
+
+    expect(getRetryOutcomes()["vis-test"].recovered).toBe(1);
+    const outcome = log.warn.mock.calls.find(([message]) => message === "retry_outcome");
+    expect(outcome?.[1]).toEqual({
+      operation: "vis-test",
+      outcome: "recovered",
+      attempts: 2,
+      eventId: "e1",
+    });
+  });
+});

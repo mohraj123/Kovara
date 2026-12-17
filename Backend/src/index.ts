@@ -56,7 +56,7 @@ import { PostgresActivityFeed } from "./submissions/activity";
 import { runDailyIndexAggregation } from "./analytics/job";
 import { PostgresAnalyticsStore } from "./analytics/store";
 import { buildIdempotencyKey } from "./idempotency";
-import { DeadLetterQueue } from "./dead-letter";
+import { DeadLetterQueue, parseRetentionDays, purgeResolvedDeadLetters } from "./dead-letter";
 import {
   AggregationScheduler,
   PostgresAggregationStore,
@@ -799,6 +799,15 @@ async function main(): Promise<void> {
     new PostgresDeadLetterStore(pgPool),
     parseEnvNumber("MAX_HANDLER_RETRIES", 3)
   );
+
+  // BE-25: purge resolved dead letters past retention, hourly.
+  const deadLetterRetentionDays = parseRetentionDays(process.env.DEAD_LETTER_RETENTION_DAYS);
+  const deadLetterPurge = setInterval(() => {
+    purgeResolvedDeadLetters(pgPool, deadLetterRetentionDays).catch((err) => {
+      logger.warn("dead_letter_purge_failed", { error: String(err) });
+    });
+  }, 3_600_000);
+  deadLetterPurge.unref();
 
   // #651: Daily price-index aggregation. The scheduler catches up any
   // outstanding day on its first tick, so a window missed while the process was

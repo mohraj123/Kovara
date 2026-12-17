@@ -651,6 +651,7 @@ async function runStream(
           await withRetry(() => handler(normalizedEvent), {
             maxAttempts: config.maxHandlerRetries ?? DEFAULT_MAX_HANDLER_RETRIES,
             operationLabel: `handleEvent:${normalizedEvent.type}`,
+            eventId: normalizedEvent.id,
             log: logger,
             signal,
           });
@@ -713,7 +714,8 @@ async function runStream(
         // successfully, so a restart resumes from a safe, committed position.
         if (config.store) {
           try {
-            await config.store.saveCursor(cursor);
+            // BE-22: event status and checkpoint commit together.
+            await config.store.commitProcessed(normalizedEvent.id, cursor);
           } catch (err) {
             logger.warn("[stream] Could not persist cursor:", err);
           }

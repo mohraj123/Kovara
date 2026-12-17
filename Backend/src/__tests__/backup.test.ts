@@ -342,3 +342,23 @@ describe("parseManifest", () => {
     ).toThrow(/database/);
   });
 });
+
+describe("incomplete restore diagnostics", () => {
+  const { validateRestore: check } = require("../backup/backup");
+
+  it("names the missing table and the short one", () => {
+    const manifest = {
+      tables: [
+        { table: "posts", rows: 3 },
+        { table: "likes", rows: 2 },
+      ],
+    };
+    const result = check(manifest, [{ table: "posts", rows: 1 }]);
+    expect(result.ok).toBe(false);
+    expect(result.failures.map((f: { check: string }) => f.check)).toEqual([
+      "row_count",
+      "missing_table",
+    ]);
+    expect(result.failures[1].detail).toContain("likes");
+  });
+});
