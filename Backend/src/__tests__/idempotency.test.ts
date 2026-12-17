@@ -213,3 +213,34 @@ describe("deriveEventId", () => {
     expect(() => deriveEventId({ ...fields, ledger: -1 })).toThrow(/ledger/);
   });
 });
+
+describe("transactional checkpoint", () => {
+  const { EventStore } = require("../event-store");
+
+  function build(failOn?: string) {
+    const statements: string[] = [];
+    const client = {
+      query: jest.fn(async (sql: string) => {
+        statements.push(sql.trim().split(/\s+/)[0]);
+        if (failOn && sql.includes(failOn)) throw new Error("boom");
+        return { rows: [] };
+      }),
+      release: jest.fn(),
+    };
+    return { store: new EventStore({ connect: async () => client }), statements, client };
+  }
+
+  it("commits status and cursor together", async () => {
+    const { store, statements } = build();
+    await store.commitProcessed("e1", "c1");
+    expect(statements).toEqual(["BEGIN", "UPDATE", "INSERT", "COMMIT"]);
+  });
+
+  it("rolls both back when the cursor write fails, so the batch replays", async () => {
+    const { store, statements, client } = build("stream_state");
+    await expect(store.commitProcessed("e1", "c1")).rejects.toThrow("boom");
+    expect(statements[statements.length - 1]).toBe("ROLLBACK");
+    expect(statements).not.toContain("COMMIT");
+    expect(client.release).toHaveBeenCalled();
+  });
+});
