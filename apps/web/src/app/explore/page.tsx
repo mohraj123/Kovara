@@ -39,6 +39,7 @@ function parseSearchResponse(value: unknown): SearchResponse {
     throw new Error('Search response was not in the expected format.');
   }
   const v = value as Record<string, unknown>;
+  if (!Array.isArray(v.posts) || !v.posts.every(isPost) || typeof v.total !== 'number' || typeof v.has_more !== 'boolean') {
   if (!Array.isArray(v.posts) || !v.posts.every(isPost)) {
     throw new Error('Search response was not in the expected format.');
   }
@@ -62,6 +63,21 @@ export default function ExplorePage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
+  const [hasSearched, setHasSearched] = useState(false);
+  const requestIdRef = useRef(0);
+
+  const handleSearch = async (nextQuery: string) => {
+    const trimmed = nextQuery.trim();
+    if (!trimmed) {
+      setQuery('');
+      setPosts([]);
+      setError(null);
+      setHasSearched(false);
+      return;
+    }
+
+    const requestId = ++requestIdRef.current;
+    setLoading(true);
   const [hasMore, setHasMore] = useState(false);
   const [offset, setOffset] = useState(0);
   const [hasSearched, setHasSearched] = useState(false);
@@ -81,11 +97,14 @@ export default function ExplorePage() {
       setPosts([]);
     }
     setError(null);
+    setQuery(trimmed);
+    setHasSearched(true);
 
     try {
       const response = await fetch(`${env.indexerApiUrl}/api/search/posts`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: trimmed, limit: 20, offset: 0 }),
         body: JSON.stringify({ query: nextQuery, limit: PAGE_SIZE, offset: nextOffset }),
         signal: controller.signal,
       });
@@ -95,6 +114,26 @@ export default function ExplorePage() {
       }
 
       const data = parseSearchResponse(await response.json());
+      if (requestId !== requestIdRef.current) return;
+      setPosts(data.posts);
+    } catch (err) {
+      if (requestId !== requestIdRef.current) return;
+      setError(err instanceof Error ? err.message : 'Search failed');
+      setPosts([]);
+    } finally {
+      if (requestId === requestIdRef.current) setLoading(false);
+    }
+  };
+
+  const statusMessage = loading
+    ? 'Searching posts.'
+    : error
+      ? `Search failed: ${error}`
+      : !hasSearched
+        ? 'Enter a search query to explore posts.'
+        : posts.length === 0
+          ? `No results found for "${query}".`
+          : `${posts.length} posts found for "${query}".`;
       if (requestId !== requestRef.current) return;
 
       setPosts((prev) => {
@@ -143,7 +182,11 @@ export default function ExplorePage() {
       </h1>
 
       <div className="mb-8">
-        <SearchBar onSearch={handleSearch} />
+        <SearchBar onSearch={handleSearch} onClear={() => handleSearch('')} />
+      </div>
+
+      <div className="sr-only" aria-live="polite" aria-atomic="true" role="status">
+        {statusMessage}
       </div>
 
       <div aria-live="polite" className="sr-only">
@@ -152,13 +195,14 @@ export default function ExplorePage() {
 
       <div>
         {loading && (
-          <div className="my-4">
+          <div className="my-4" aria-hidden="true">
             <PostCardSkeletonList count={3} />
           </div>
         )}
 
         {error && (
           <div role="alert" className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded mb-4">
+            {error}
             <p>{error}</p>
             {query && (
               <button
@@ -185,6 +229,7 @@ export default function ExplorePage() {
                 <span className="text-sm text-gray-600 break-all">By {post.author || 'Unknown author'}</span>
                 <time className="text-sm text-gray-500 shrink-0">{formatTimestamp(post.timestamp)}</time>
               </div>
+              <p className="text-gray-900 mb-2 whitespace-pre-wrap break-words">{post.content || '[No content]'}</p>
 
               <p className="text-gray-900 mb-2 whitespace-pre-wrap break-words">{post.content || '[No content]'}</p>
 
@@ -207,6 +252,19 @@ export default function ExplorePage() {
         </section>
       )}
 
+      {!loading && !error && !hasSearched && posts.length === 0 && (
+        <EmptyState
+          icon="🔍"
+          title="Search posts"
+          description="Enter a search query above to discover posts from across the network."
+        />
+      )}
+
+      {!loading && !error && hasSearched && posts.length === 0 && (
+        <EmptyState
+          icon="🗂️"
+          title="No results found"
+          description={`No posts matched "${query}". Try different keywords.`}
       {!loading && !error && hasSearched && posts.length === 0 && (
         <EmptyState
           icon="🔍"
