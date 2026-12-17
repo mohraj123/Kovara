@@ -10,6 +10,11 @@ export interface PostDeletedEvent {
   post_id: bigint;
   author: string;
 }
+
+export interface PostUpdatedEvent {
+  post_id: bigint;
+  author: string;
+}
  // const applied = await getAppliedMigrations(pool);
 /**
  * Handle a Follow event.
@@ -183,6 +188,66 @@ export async function handlePostDeleted(
   }
 }
 
+/**
+ * Validate a raw event object has the shape expected for a PostUpdated event.
+ */
+export function validatePostUpdatedEvent(event: unknown): asserts event is PostUpdatedEvent {
+  if (!event || typeof event !== "object") {
+    throw new Error("PostUpdated event must be a non-null object");
+  }
+  const e = event as Record<string, unknown>;
+  if (typeof e.post_id !== "bigint" && typeof e.post_id !== "number" && typeof e.post_id !== "string") {
+    throw new Error("PostUpdated event missing or invalid field: post_id");
+  }
+  if (typeof e.author !== "string" || e.author.trim() === "") {
+    throw new Error("PostUpdated event missing or invalid field: author");
+  }
+}
+
+/**
+ * Handle PostUpdatedEvent.
+ *
+ * Edits are state assertions ordered by ledger: an update is applied only when
+ * its ledger is strictly newer than the last applied update (updated_ledger).
+ * A redelivered update (same ledger) or an out-of-order older edit therefore
+ * changes nothing, while a later edit replaces the earlier content. Soft-deleted
+ * posts are left untouched.
+ */
+export async function handlePostUpdated(
+  pool: Pool,
+  event: PostUpdatedEvent,
+  context: PostEventContext
+): Promise<void> {
+  const post_id = validatePostId(event.post_id, "post_id");
+  const author = requireAuthor(event.author);
+  const ledgerSeq = context.ledgerSeq;
+  if (!Number.isInteger(ledgerSeq) || ledgerSeq < 0) {
+    throw new Error(`Invalid ledger sequence: ${String(ledgerSeq)}`);
+  }
+  const content = context.content ?? "";
+
+  const query = `
+    UPDATE posts
+    SET content = $1, updated_ledger = $4
+    WHERE id = $2 AND author = $3 AND deleted_at IS NULL AND updated_ledger < $4
+  `;
+
+  const values = [content, post_id.toString(), author, ledgerSeq];
+
+  try {
+    const result = await pool.query(query, values);
+
+    if (result.rowCount === 0) {
+      logger.info(`Post ${post_id} update ignored (duplicate, stale, missing or deleted)`);
+    } else {
+      logger.always(`Post ${post_id} updated by ${author}`);
+    }
+  } catch (error) {
+    logger.error(`Error handling PostUpdatedEvent for post ${post_id}:`, error);
+    throw error;
+  }
+}
+
 export async function fetchPostContent(_contractId: string, _postId: bigint): Promise<string> {
   return "";
 }
@@ -212,6 +277,21 @@ export function createMockPostDeletedEvent(
       txHash: "0xabcdef1234567890",
       ledgerSeq: 12346,
       timestamp: new Date(),
+    },
+  };
+}
+
+export function createMockPostUpdatedEvent(
+  post_id: bigint = 1n,
+  author: string = "GXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+): { event: PostUpdatedEvent; context: PostEventContext } {
+  return {
+    event: { post_id, author },
+    context: {
+      txHash: "0xupdated1234567890",
+      ledgerSeq: 12347,
+      timestamp: new Date(),
+      content: "Updated post content",
     },
   };
 }
