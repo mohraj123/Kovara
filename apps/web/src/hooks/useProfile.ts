@@ -1,32 +1,51 @@
-// hooks/useProfile.ts
-
 import { useEffect, useState } from 'react';
-import { getProfile } from '@/lib/contracts/profile';
+import { ProfileContractClient, type ProfileData } from '@/lib/contract/profile';
+
+type ProfileStatus = 'idle' | 'loading' | 'success' | 'not-found' | 'error';
 
 export function useProfile(address?: string) {
-  const [profile, setProfile] = useState(null);
-  const [loading, setLoading] = useState(false);
+  const [profile, setProfile] = useState<ProfileData | null>(null);
+  const [status, setStatus] = useState<ProfileStatus>(address ? 'loading' : 'idle');
+  const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    if (!address) return;
-      // onPress={() => router.push("/connect" as Parameters<typeof router.push>[0])}
+    if (!address) {
+      setProfile(null);
+      setError(null);
+      setStatus('idle');
+      return;
+    }
+
+    let cancelled = false;
+    setProfile(null);
+    setError(null);
+    setStatus('loading');
 
     async function load() {
-      setLoading(true);
-
       try {
-        const result = await getProfile(address);
+        const result = await ProfileContractClient.getProfile(address);
+        if (cancelled) return;
         setProfile(result);
-      } finally {
-        setLoading(false);
+        setStatus(result ? 'success' : 'not-found');
+      } catch (err) {
+        if (cancelled) return;
+        console.error('Failed to load profile:', err);
+        setError(err instanceof Error ? err.message : 'Could not load this profile.');
+        setStatus('error');
       }
     }
 
     load();
-  }, [address]);
+    return () => {
+      cancelled = true;
+    };
+  }, [address, attempt]);
 
   return {
     profile,
-    loading,
+    status,
+    error,
+    retry: () => setAttempt((current) => current + 1),
   };
 }
