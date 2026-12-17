@@ -298,3 +298,12 @@ describe('IndexerClient — request timeout (FE-27)', () => {
     );
   });
 });
+it('surfaces malformed success payload handling through typed consumers (regression guard)', async () => {
+  (global.fetch as jest.Mock).mockResolvedValueOnce({
+    ok: true,
+    json: async () => ({ posts: 'bad' }),
+  });
+
+  const data = await client.request<any>({ endpoint: 'api/search/posts' });
+  expect(data.posts).toBe('bad');
+});
