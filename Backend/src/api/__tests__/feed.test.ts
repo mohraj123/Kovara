@@ -156,6 +156,36 @@ describe("activity pagination cursors (#1043)", () => {
   });
 });
 
+describe("activity filters", () => {
+  const ADDR = "GAZJ2EQV2ES6R5BLUNXMNFR5VN3HQF4KXJ2GM5Q7GQHT5XBC2CRX3GK3";
+
+  function build() {
+    const list = jest.fn().mockResolvedValue({ activities: [], hasMore: false });
+    const app = express();
+    app.use("/activity", createActivityRouter({ list } as unknown as PostgresActivityFeed));
+    return { app, list };
+  }
+
+  it("composes kind and date filters", async () => {
+    const { app, list } = build();
+    const res = await request(app).get(`/activity/${ADDR}?kind=vote&from=2026-01-01&to=2026-02-01`);
+    expect(res.status).toBe(200);
+    expect(list).toHaveBeenCalledWith(ADDR, 20, 0, {
+      kind: "vote",
+      from: "2026-01-01T00:00:00.000Z",
+      to: "2026-02-01T00:00:00.000Z",
+    });
+  });
+
+  it.each(["from=nope", "from=2026-02-01&to=2026-01-01", "kind=other"])(
+    "rejects %s with 400",
+    async (query) => {
+      const { app, list } = build();
+      const res = await request(app).get(`/activity/${ADDR}?${query}`);
+      expect(res.status).toBe(400);
+      expect(list).not.toHaveBeenCalled();
+    }
+  );
 describe("contributor activity includes tips and likes", () => {
   it("counts every source and shapes post-based entries", async () => {
     const query = jest

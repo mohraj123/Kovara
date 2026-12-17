@@ -11,6 +11,12 @@ export interface ActivityItem {
   postId?: string;
   details: Record<string, string>;
 }
+export interface ActivityFilter {
+  kind?: ActivityKind;
+  /** Inclusive ISO-8601 bounds. */
+  from?: string;
+  to?: string;
+}
 export interface ActivityPage {
   address: string;
   activities: ActivityItem[];
@@ -27,6 +33,13 @@ export interface ActivityPage {
 export class PostgresActivityFeed {
   constructor(private readonly pool: Pool) {}
 
+  async list(
+    address: string,
+    limit: number,
+    offset: number,
+    filter: ActivityFilter = {}
+  ): Promise<ActivityPage> {
+    const source = `FROM (
   async list(address: string, limit: number, offset: number): Promise<ActivityPage> {
     const count = await this.pool.query<{ total: string }>(
       `SELECT (SELECT COUNT(*) FROM submissions WHERE submitter = $1) +
@@ -58,9 +71,20 @@ export class PostgresActivityFeed {
                 '{}'::jsonb AS details
          FROM likes WHERE user_address = $1
        ) activity
+       WHERE ($2::text IS NULL OR kind = $2)
+         AND ($3::timestamptz IS NULL OR occurred_at >= $3::timestamptz)
+         AND ($4::timestamptz IS NULL OR occurred_at <= $4::timestamptz)`;
+    const params = [address, filter.kind ?? null, filter.from ?? null, filter.to ?? null];
+    const count = await this.pool.query<{ total: string }>(
+      `SELECT COUNT(*) AS total ${source}`,
+      params
+    );
+    const total = Number(count.rows[0]?.total ?? 0);
+    const result = await this.pool.query<Record<string, unknown>>(
+      `SELECT id, kind, occurred_at, submission_id, details ${source}
        ORDER BY occurred_at DESC, kind ASC, id ASC
-       LIMIT $2 OFFSET $3`,
-      [address, limit, offset]
+       LIMIT $5 OFFSET $6`,
+      [...params, limit, offset]
     );
     return {
       address,

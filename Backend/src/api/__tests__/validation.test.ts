@@ -468,3 +468,39 @@ describe("optional Stellar address normalization (BE-32)", () => {
     }
   });
 });
+
+describe("paginated routes reject the same invalid bounds", () => {
+  const supertest = require("supertest");
+  const { createApp } = require("../index");
+  const address = "GAZJ2EQV2ES6R5BLUNXMNFR5VN3HQF4KXJ2GM5Q7GQHT5XBC2CRX3GK3";
+  const routes = [
+    "/api/v1/posts",
+    "/api/v1/pools",
+    `/api/v1/follows/${address}/followers`,
+    `/api/v1/follows/${address}/following`,
+  ];
+  const cases: [string, string][] = [
+    ["limit=0", "INVALID_QUERY"],
+    ["limit=1.5", "INVALID_QUERY"],
+    ["limit=101", "LIMIT_EXCEEDED"],
+    ["offset=-1", "INVALID_QUERY"],
+  ];
+
+  // The pools router is only mounted behind this flag.
+  const previousFlag = process.env.EXPERIMENTAL_FEATURES;
+  beforeAll(() => {
+    process.env.EXPERIMENTAL_FEATURES = "true";
+  });
+  afterAll(() => {
+    if (previousFlag === undefined) delete process.env.EXPERIMENTAL_FEATURES;
+    else process.env.EXPERIMENTAL_FEATURES = previousFlag;
+  });
+
+  describe.each(routes)("%s", (route) => {
+    it.each(cases)("rejects %s", async (query, code) => {
+      const res = await supertest(createApp({}, {})).get(`${route}?${query}`);
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe(code);
+    });
+  });
+});
