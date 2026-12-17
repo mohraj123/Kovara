@@ -2,76 +2,35 @@
 
 The four Kovara Soroban contracts, as a reproducible Rust Cargo workspace:
 
-| Contract | Crate | Purpose |
-|---|---|---|
-| PriceVault | `kovara-price-vault` | Stores raw price submissions keyed by `(country_iso, category, timestamp)` |
-| SentinelPool | `kovara-sentinel-pool` | Manages verifier staking, quorum logic, and slashing |
-| FlowRewards | `kovara-flow-rewards` | Releases XLM / Stellar USDC to verified submitters and verifiers |
-| KovaraIndex | `kovara-index` | Aggregates verified prices into the daily `KVI` per country |
+| Contract     | Crate                  | Purpose                                                                    |
+| ------------ | ---------------------- | -------------------------------------------------------------------------- |
+| PriceVault   | `kovara-price-vault`   | Stores raw price submissions keyed by `(country_iso, category, timestamp)` |
+| SentinelPool | `kovara-sentinel-pool` | Manages verifier staking, quorum logic, and slashing                       |
+| FlowRewards  | `kovara-flow-rewards`  | Releases XLM / Stellar USDC to verified submitters and verifiers           |
+| KovaraIndex  | `kovara-index`         | Aggregates verified prices into the daily `KVI` per country                |
 
-## Prerequisites
+## Contract release compatibility checklist (CT-50)
 
-- Rust **stable** (1.84+ recommended; the Soroban environment supports 1.82+)
-- The appropriate WebAssembly build target:
-  - Rust 1.82+: `rustup target add wasm32v1-none`
-  - Rust 1.81 or earlier: `rustup target add wasm32-unknown-unknown`
-- `soroban-cli` (for deploying, optional for plain builds):
-  ```sh
-  cargo install --locked stellar-cli
-  ```
+Use this checklist for every contract release candidate. A release is ready only when every item is checked.
 
-## Build
+### Build and artifact gates
+- [ ] `cargo fmt --all -- --check` passes in `Contract/`.
+- [ ] `cargo build --workspace --release --target wasm32-unknown-unknown` passes in `Contract/`.
+- [ ] Built WASM artifacts are the ones reviewed/released (no local uncommitted rebuild drift).
 
-Build the whole workspace, passing the target matching your toolchain (the
-`.cargo/config.toml` sets the matching linker flags automatically):
+### Compatibility gates
+- [ ] Storage layout changes are reviewed for backward compatibility (existing keys/variants/types remain readable, or a migration exists).
+- [ ] Public contract interfaces are reviewed for breaking changes (function names/args/return types/errors/events).
+- [ ] Error-code and event-shape changes are intentional and documented where consumers depend on them.
+- [ ] New behavior has bounded failure modes (explicit errors, no silent truncation/overflow).
 
-```sh
-# Rust 1.82+
-cargo build --release --target wasm32v1-none
+### Verification gates
+- [ ] Contract tests covering changed behavior pass.
+- [ ] Migration/upgrade path is documented when schema or state interpretation changes.
+- [ ] Release notes include: contracts changed, compatibility impact, migration steps (if any), and rollback/mitigation plan.
 
-# Rust 1.81 or earlier
-cargo build --release --target wasm32-unknown-unknown
-```
-
-Build a single contract:
-
-```sh
-cargo build --release --target wasm32v1-none -p kovara-index
-```
-
-The `.wasm` artifacts land in `target/<target>/release/`.
-
-For the first-time dependency resolution / reproducible lockfile:
-
-```sh
-cargo generate-lockfile
-# after a lockfile is present, `--locked` bakes reproducibility in:
-cargo build --release --locked --target wasm32v1-none
-```
-
-## Test
-
-```sh
-cargo test
-```
-
-## Lint / format
-
-```sh
-cargo fmt --check
-cargo clippy --release --target wasm32v1-none -- -D warnings
-```
-
-## Deploy (Testnet)
-
-With `soroban-cli` installed (which selects the matching build target for you):
-
-```sh
-soroban contract build
-soroban contract deploy \
-  --wasm target/wasm32v1-none/release/kovara_index.wasm \
-  --network testnet
-```
-
-Use the `kovara-index` contract address reported by the command as the
-`CONTRACT_ID` for the indexer backend.
+### Contract-specific notes
+- `flow-rewards`: keep grant/revocation accounting invariants and history pagination behavior compatible unless a migration is included.
+- `sentinel-pool`: keep slash lifecycle, appeal window semantics, and governance authorization rules explicit.
+- `price-vault`: preserve category-bound validation and submission/index read compatibility.
+- `kovara-index`: preserve aggregation input/output compatibility for downstream consumers.

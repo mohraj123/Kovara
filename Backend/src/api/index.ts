@@ -2,16 +2,24 @@ import "express-async-errors";
 import express, { Request, Response, NextFunction } from "express";
 import cors from "cors";
 import rateLimit, { RateLimitRequestHandler } from "express-rate-limit";
-import crypto from "crypto";
 import { Database } from "../db";
 import { ApiErrorResponse, DebugSnapshot } from "./contracts";
 import { sendError, sendNotFound } from "./response";
 import { logger } from "../logger";
+import { requestIdMiddleware } from "../request-context";
 import pkg from "../../package.json";
 import {
   addressRateLimiter,
   setAddressRateLimit,
 } from "../middleware/address-rate-limit";
+import {
+  abuseDetection,
+  AbuseDetector,
+} from "../middleware/abuse-detection";
+import { tieredRateLimits } from "../middleware/rate-limit-tiers";
+import { createSearchRouter } from "./search-router";
+import { PostgresSearchStore } from "../search/store";
+import { Pool } from "pg";
 
 const VERSION = pkg.version;
 const API_V1_PREFIX = "/api/v1";
@@ -65,6 +73,29 @@ import { createProfilesRouter } from "./routes/profiles";
 import { createPostsRouter } from "./routes/posts";
 import { createFollowsRouter } from "./routes/follows";
 import { createPoolsRouter } from "./routes/pools";
+import { createFeedRouter } from "../feed/routes";
+import { createSubmissionsRouter } from "./routes/submissions";
+import { createRewardsRouter } from "../rewards/routes";
+import { RewardStore } from "../rewards/store";
+import { createAuditRouter } from "../audit/routes";
+import { AuditStore } from "../audit/store";
+import { PostgresSubmissionFeed } from "../submissions/feed";
+import { createIndexRouter } from "../analytics/routes";
+import { PostgresAnalyticsStore } from "../analytics/store";
+import { createModerationRouter } from "./routes/moderation";
+import { ModerationStore } from "../verification/moderation";
+import { createActivityRouter } from "./routes/activity";
+import { createReconciliationRouter } from "../reconciliation/routes";
+import type { ReconciliationQueryStore } from "../reconciliation/stores";
+import {
+  createMetricsMiddleware,
+  jsonMetricsHandler,
+  metrics,
+  metricsTokenGuard,
+  MetricsRegistry,
+  prometheusHandler,
+} from "../metrics";
+import { parseStellarAddress, sendValidationError } from "./validation";
 
 // ── Auth middleware (BE-25) ───────────────────────────────────────────────────
 
@@ -106,6 +137,71 @@ export interface AppOptions {
    * deployments are unaffected.
    */
   authMiddleware?: AuthMiddleware;
+  /**
+   * A live Postgres pool. Enables the ranked search routes (#660) and the
+   * response cache that backs them (#662).
+   *
+   * Optional on purpose: `createApp` is called in tests with a stub `Database`
+   * and no pool at all, so search must be additive rather than required. When
+   * absent, `/search` is not mounted and the old `/search/posts` endpoint
+   * remains the only search surface.
+   */
+  pool?: Pool;
+  /** Injected in tests. Defaults to a store over `options.pool`. */
+  searchStore?: PostgresSearchStore;
+  /**
+   * Injected in tests. The same instance is shared with the `/abuse` operator
+   * endpoint, so the endpoint reports live state rather than an empty set.
+   */
+  abuseDetector?: AbuseDetector;
+
+  /**
+   * #679: the process-wide metrics registry. Injected in tests so assertions
+   * read an isolated registry rather than the shared default.
+   */
+  metricsRegistry?: MetricsRegistry;
+
+  /**
+   * #657: reward status, claim history, and the claim endpoint.
+   *
+   * Supplied by the caller rather than built from `db`, because these stores
+   * need a `pg.Pool` and issue transactional SQL that the `Database`
+   * repository interface has no reason to expose. When a store is omitted its
+   * routes are simply not mounted, so existing deployments and tests are
+   * unaffected.
+   */
+  rewardStore?: RewardStore;
+
+  /**
+   * #658: audit log reads plus whole-stream chain verification.
+   */
+  auditStore?: AuditStore;
+
+  /**
+   * #659: the paginated, filtered submission feed.
+  */
+  submissionFeed?: PostgresSubmissionFeed;
+  /** Activity feed store, mounted when supplied. */
+  activityFeed?: import("../submissions/activity").PostgresActivityFeed;
+
+  /**
+   * #654/#655: Analytics store backing the historical index series, the country
+   * leaderboard, and the filter-decision log.
+   *
+   * Supplied by the caller rather than constructed from `db` because these
+   * endpoints issue analytical SQL (windowing, ranking, partial indexes) that the
+   * `Database` repository interface has no reason to expose. When it is
+   * omitted, `/index` is not mounted and every other route behaves exactly as
+   * before, so existing deployments and tests need no change.
+   */
+  analyticsStore?: PostgresAnalyticsStore;
+
+  /**
+   * #669: the run history and discrepancies behind the daily reconciliation
+   * job. Optional like the other stores; omitting it leaves `/reconciliation`
+   * unmounted and every other route unchanged.
+   */
+  reconciliationStore?: ReconciliationQueryStore;
 }
 
 // ── Runtime configuration (all values are env-overridable) ─────────────────
@@ -165,16 +261,6 @@ export function isDatabaseError(err: unknown): boolean {
   return false;
 }
 
-// ── Request correlation ID ─────────────────────────────────────────────────
-
-declare global {
-  namespace Express {
-    interface Request {
-      correlationId?: string;
-    }
-  }
-}
-
 // ── App factory ───────────────────────────────────────────────────────────────
 
 export function createApp(db: Database, options: AppOptions = {}): express.Application {
@@ -205,20 +291,32 @@ export function createApp(db: Database, options: AppOptions = {}): express.Appli
     app.set("trust proxy", TRUST_PROXY);
   }
 
-  // ── Correlation ID middleware ────────────────────────────────────────────────
-  app.use((req: Request, _res: Response, next: NextFunction): void => {
-    const id = (req.headers["x-correlation-id"] as string) || crypto.randomUUID();
-    req.correlationId = id;
-    next();
-  });
+  // ── Request ID middleware (#684) ─────────────────────────────────────────────
+  // Resolves or generates the request id, exposes it to handlers and logs, and
+  // echoes it on every response — replacing the per-route X-Correlation-Id
+  // echoes that only covered a subset of routes.
+  app.use(requestIdMiddleware);
+
+  // ── Metrics collection (#679) ───────────────────────────────────────────────
+  // Every request is recorded into one registry — latency, throughput and
+  // errors — so `/metrics` and `/api/v1/metrics` report live traffic rather
+  // than requiring an operator to grep logs. Scrape paths are skipped by the
+  // middleware itself so reading the metrics does not change them.
+  const metricsRegistry: MetricsRegistry = options.metricsRegistry ?? metrics;
+  app.use(createMetricsMiddleware({ registry: metricsRegistry }));
 
   // ── Health check (unlimited) ────────────────────────────────────────────────
   app.get("/health", async (_req: Request, res: Response): Promise<void> => {
     let dbStatus = "ok";
+    const probeStartedAt = Date.now();
     try {
       await db.getProfile("__health_check_probe__");
     } catch {
       dbStatus = "unavailable";
+    }
+    if (metricsRegistry.has("db_probe_duration_ms")) {
+      metricsRegistry.observe("db_probe_duration_ms", Date.now() - probeStartedAt);
+      metricsRegistry.setGauge("service_up", dbStatus === "ok" ? 1 : 0);
     }
 
     const status = dbStatus === "ok" ? "ok" : "degraded";
@@ -228,6 +326,11 @@ export function createApp(db: Database, options: AppOptions = {}): express.Appli
       db: dbStatus,
     });
   });
+
+  // ── Prometheus metrics (unlimited, no auth unless METRICS_TOKEN is set) ──────
+  // Registered before the rate limiter, like `/health`: a scraper that gets
+  // throttled stops reporting exactly when the service is under load.
+  app.get("/metrics", metricsTokenGuard(), prometheusHandler(metricsRegistry));
 
   // ── Version metadata (unlimited, no auth required) ──────────────────────────
   app.get("/version", (_req: Request, res: Response): void => {
@@ -245,6 +348,18 @@ export function createApp(db: Database, options: AppOptions = {}): express.Appli
     app.use(LEGACY_API_PREFIX, apiLimiter);
   }
 
+  // ── Abuse detection (#661) ──────────────────────────────────────────────────
+  // Runs after the flat limiter so a client that exceeds the shared budget is
+  // refused by the cheap counter first; this layer only has to reason about the
+  // clients the counter considers acceptable.
+  //
+  // The detector instance is held here and handed to the /abuse endpoint below,
+  // so the operator view reports the same state the middleware is enforcing.
+  const abuse = options.abuseDetector ?? new AbuseDetector();
+  if (process.env.ENABLE_ABUSE_DETECTION !== "false") {
+    app.use(LEGACY_API_PREFIX, abuseDetection({ detector: abuse }));
+  }
+
 // BE-25: Apply the auth middleware to all /api routes after rate limiting.
 // Routes registered below this line are covered; the health check above is
 // intentionally excluded.
@@ -254,13 +369,118 @@ export function createApp(db: Database, options: AppOptions = {}): express.Appli
 // happens in the options passed to createApp.
 // app.use("/api", authMiddleware);
 
+  // ── Security-sensitive header guard (issue #665) ────────────────────────────
+  // `x-stellar-address` is a client-supplied identity hint that the address
+  // rate limiter keys on (see middleware/address-rate-limit.ts). A malformed
+  // value is silently ignored there and falls back to IP limiting, which means
+  // a client can quietly avoid per-address accounting by sending garbage. The
+  // header is an explicitly treated, security-sensitive field, so it is
+  // rejected here — once, for every public endpoint — rather than being
+  // tolerated by one layer and ignored by another.
+  apiRouter.use((req: Request, res: Response, next: NextFunction): void => {
+    const header = req.headers["x-stellar-address"];
+    if (header === undefined) {
+      next();
+      return;
+    }
+    const parsed = parseStellarAddress(header, "x-stellar-address");
+    if (!parsed.ok) {
+      sendValidationError(res, parsed.issue);
+      return;
+    }
+    next();
+  });
+
   apiRouter.use("/profiles", createProfilesRouter(db));
   apiRouter.use("/posts", createPostsRouter(db));
+  // #676: ranked / recent / trending content feed.
+  apiRouter.use("/feed", createFeedRouter(db));
   apiRouter.use("/follows", createFollowsRouter(db));
+
+  // ── Ranked unified search (#660/#662/#663) ──────────────────────────────────
+  // Mounted only when a pool is available. The tiered limiter wraps the search
+  // router specifically rather than being applied app-wide, because a tighter
+  // budget on a whole-path prefix would also capture unrelated endpoints that
+  // merely contain "/index" in their name.
+  if (options.pool) {
+    const searchStore = options.searchStore ?? new PostgresSearchStore(options.pool);
+    const searchLimiter = tieredRateLimits();
+    apiRouter.use(
+      "/search",
+      searchLimiter.search,
+      createSearchRouter({ pool: options.pool, store: searchStore })
+    );
+    // The old POST /search/posts stays mounted below; the new router is GET
+    // /search, so the two coexist and existing clients are unaffected.
+  }
+
+  // ── Abuse operator endpoints (#661) ─────────────────────────────────────────
+  // Read-only view of what the detector has seen. Detection that only writes to
+  // a log is invisible to an on-call engineer without log access, so the
+  // counters are exposed over HTTP.
+  apiRouter.get("/abuse", (_req: Request, res: Response): void => {
+    res.status(200).json(abuse.snapshot());
+  });
+
+  /**
+   * Lift a block early.
+   *
+   * Cooldowns are temporary by design, but a false positive on a shared NAT or
+   * corporate proxy can last up to the max cooldown. This is the escape hatch,
+   * and it is a POST because it mutates state.
+   */
+  apiRouter.post("/abuse/unblock", (req: Request, res: Response): void => {
+    const identity = (req.body as { identity?: unknown } | undefined)?.identity;
+    if (typeof identity !== "string" || identity === "") {
+      res.status(400).json({ error: "identity is required", code: "INVALID_IDENTITY" });
+      return;
+    }
+    const found = abuse.unblock(identity);
+    res.status(found ? 200 : 404).json({
+      unblocked: found,
+      identity,
+      // 404 rather than a silent 200: an operator unblocking a typo'd identity
+      // must be able to tell that nothing happened.
+      ...(found ? {} : { error: "no tracked identity matched", code: "IDENTITY_NOT_FOUND" }),
+    });
+  });
+  // Moderation / fraud review (issue #645). The store is created once per app so
+  // cases and their action logs survive across requests; a per-request store
+  // would make every case unreachable a moment after it was filed.
+  apiRouter.use("/moderation", createModerationRouter(new ModerationStore()));
 
 // Conditionally mount experimental routes
   if (process.env.EXPERIMENTAL_FEATURES === "true") {
     apiRouter.use("/pools", createPoolsRouter(db));
+  }
+
+  // #659: submission feed with pagination and status/user/date filters.
+  if (options.submissionFeed) {
+    apiRouter.use("/submissions", createSubmissionsRouter(options.submissionFeed));
+  }
+
+  // #657: reward status, claim history, and the claim endpoint.
+  if (options.rewardStore) {
+    apiRouter.use("/rewards", createRewardsRouter(options.rewardStore));
+  }
+
+  // #658: audit reads and chain verification.
+  if (options.auditStore) {
+    apiRouter.use("/audit", createAuditRouter(options.auditStore));
+  }
+
+  // #654/#655: historical index series, country leaderboards, and the filter
+  // decision log. Mounted only when a store is supplied — see AppOptions.
+  if (options.analyticsStore) {
+    apiRouter.use("/index", createIndexRouter(options.analyticsStore));
+  }
+  if (options.activityFeed) {
+    apiRouter.use("/activity", createActivityRouter(options.activityFeed));
+  }
+
+  // #669: reconciliation run history and discrepancies.
+  if (options.reconciliationStore) {
+    apiRouter.use("/reconciliation", createReconciliationRouter(options.reconciliationStore));
   }
 
   interface SearchQuery {
@@ -431,6 +651,12 @@ export function createApp(db: Database, options: AppOptions = {}): express.Appli
       );
     }
   );
+
+  // ── Metrics snapshot (#679) ─────────────────────────────────────────────────
+  // The same registry as the Prometheus endpoint, rendered as JSON for an
+  // operator who wants the current latency/throughput/error picture without a
+  // Prometheus stack. `/metrics` is the Prometheus form of this data.
+  apiRouter.get("/metrics", metricsTokenGuard(), jsonMetricsHandler(metricsRegistry));
 
   // ── 404 catch-all for API routes (BE-26) ───────────────────────────────────
   // Returns a consistent JSON error body instead of the default Express HTML.

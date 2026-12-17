@@ -1,268 +1,357 @@
-#![no_std]
 //! `PriceVault` — stores raw price submissions keyed by `(country_iso,
-//! category, timestamp)`.
+//! category, valid_from)`.
 //!
-//! This is the scaffolding landing pad for the Kovara price vault (CT-001).
-//! It wires the contract to the Soroban SDK and exposes a minimal, safe
-//! submission/read surface so the workspace builds and the storage layout is
-//! in place. Deeper submission semantics are owned by subsequent contract
-//! issues and will extend this crate.
+//! A submission is a single cost-of-living observation (bread, rent, transport,
+//! …) made in a given country at a given moment. Each observation carries an
+//! explicit **validity window** and moves through a strict **verification
+//! state machine** before it can be aggregated into the Kovara index.
 //!
-//! # Schema validation for serialized payloads (issue #739)
+//! ```text
+//!                         ┌──────────────► Verified   (terminal)
+//!  submit() ──► Pending ──┤
+//!                         └──────────────► Rejected   (terminal)
+//! ```
 //!
-//! Soroban contracts receive inputs as XDR-serialized values.  Before any
-//! of those values are used or persisted they must pass a schema validation
-//! step that is:
+//! # Design invariants
 //!
-//! - **Consistent**: the same `PayloadSchema` descriptor and `validate`
-//!   function are used across every entry point.
-//! - **Explicit**: every constraint is named as a variant of
-//!   [`ValidationError`]; there is no catch-all "invalid input" code.
-//! - **Pure**: validation never mutates state — it is a predicate over the
-//!   raw input values, callable before `require_auth` so malformed calls
-//!   are rejected at minimum cost.
+//! ## Validation happens before auth, and before storage
 //!
-//! ## `payload` module
+//! Every rejection path in [`PriceVault::submit`] is a **pure** predicate over
+//! the caller's arguments. The order is fixed:
 //!
-//! The [`payload`] module is the single validation entry point.  It exposes:
+//! 1. [`registry`] — the country and category must be known identifiers.
+//! 2. [`payload`] — the arguments must satisfy [`SUBMIT_SCHEMA`].
+//! 3. [`guards`] — arithmetic is checked, never assumed.
 //!
-//! | Item | Purpose |
-//! |---|---|
-//! | [`payload::FieldKind`] | Discriminant for the type of a validated field. |
-//! | [`payload::Constraint`] | A named constraint applied to a single field. |
-//! | [`payload::PayloadSchema`] | An ordered list of `Constraint`s that fully describes what a valid payload looks like. |
-//! | [`payload::validate`] | Apply a `PayloadSchema` to a `SubmitPayload`, returning the first failing constraint as `Err(ValidationError)`. |
-//! | [`payload::SubmitPayload`] | A plain-struct view of the `submit` arguments, passed by value to `validate` so no cloning of contract-SDK types is needed. |
+//! Only then does the contract call `require_auth` and touch storage. A
+//! malformed call therefore costs the caller nothing beyond the validation it
+//! already had to pay for, and can never leave a partial write behind.
 //!
-//! ## Wiring into `submit`
-//!
-//! `PriceVault::submit` calls `payload::validate` with a fixed
-//! `SUBMIT_SCHEMA` before `require_auth` and before any storage access.
-//! A malformed payload is rejected at the gate — no auth side-effects, no
-//! partial writes, no ambiguous state.
-//!
-//! ## Extension pattern
-//!
-//! Any other contract entry point (e.g. a future `update_config`,
-//! `set_status`, or `aggregate`) follows the same pattern:
-//! 1. Define a `*Payload` struct capturing the raw arguments.
-//! 2. Define a `*_SCHEMA: &[Constraint]` constant.
-//! 3. Call `payload::validate(&schema, &payload)?` as the first line of the
-//!    entry point body.
-//!
-//! This is the "consistent validation across contract interfaces"
-//! acceptance criterion.
-
-use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, Address, Env, Symbol,
-};
-
-// ── Validation error codes ────────────────────────────────────────────────────
-//! # Fail-safe checks for zero and negative values (issue #728)
-//!
-//! All arithmetic entry points in this contract validate inputs through a
-//! single shared [`guards`] module before touching contract state.  The
-//! rules are:
-//!
-//! | Guard | Rule |
-//! |---|---|
-//! | `require_positive_price` | `value` must be `> 0`; zero or negative corrupts the KVI median. |
-//! | `require_positive_u64` | Generic `u64` must be `> 0`; used for timestamps and counts. |
-//! | `require_positive_i128` | Generic `i128` must be `> 0`; used for stake and reward amounts. |
-//! | `require_no_overflow_add` | `a.checked_add(b)` — panics would break contract execution; explicit error instead. |
-//! | `require_no_overflow_mul` | `a.checked_mul(b)` — same rationale. |
-//!
-//! Every guard is a pure function that returns `Err(Error::*)` rather than
-//! panicking.  Soroban contracts must never panic on bad input — a panic
-//! aborts the transaction and burns fees without giving the caller a
-//! meaningful error code.  All guards satisfy the
-//! "arithmetic functions fail safely instead of causing undefined behavior"
-//! acceptance criterion.
-//!
-//! ## Negative-path test coverage
-//!
-//! Every guard has at least one negative-path test (bad input → expected
-//! error) and at least one positive-path test (good input → `Ok`).  The
-//! aggregate test suite documents every rejected case, satisfying the
-//! "validation logic is asserted with negative-path tests" acceptance
-//! criterion.
-//! # Time-window tracking for price validity (issue #735)
-//!
-//! Every price submission now carries an explicit validity window:
+//! ## Validity windows
 //!
 //! ```text
 //! valid_from ──────────── valid_until
 //!     │                      │
 //!  earliest ledger ts     expiry ts (exclusive)
-//!  at which the price     after which the price
-//!  is considered fresh    is considered stale
 //! ```
 //!
-//! ## Design
+//! The lower bound is inclusive, the upper bound exclusive, so consecutive
+//! non-overlapping windows `[t, t+w)` and `[t+w, t+2w)` never both claim a
+//! query timestamp. [`PriceVault::is_valid_at`] is the canonical predicate;
+//! [`PriceVault::get_valid`] combines it with the read.
 //!
-//! **`valid_from`** is the observation timestamp supplied by the submitter
-//! (previously called `timestamp`; still the storage key component).
+//! ## Terminal states are terminal
 //!
-//! **`valid_until`** is `valid_from + validity_window_secs`.  The caller
-//! passes `validity_window_secs` at submission time.  A positive, non-zero
-//! window is required; zero or overflow are rejected with
-//! [`Error::InvalidWindow`].
+//! `Verified` and `Rejected` are absorbing. There is no path back to `Pending`
+//! and no path between them — see [`SubmissionStatus::can_transition_to`]. An
+//! attempt to leave a terminal state fails with [`Error::InvalidTransition`]
+//! and leaves the record byte-for-byte unchanged.
 //!
-//! **`DEFAULT_VALIDITY_WINDOW_SECS`** (86 400 s = 24 h) is the recommended
-//! window for daily cost-of-living price observations.  Callers may pass a
-//! different value but it must still be positive.
+//! ## Rejected calls are silent
 //!
-//! ## Expiry checks
+//! Every mutating entry point publishes its event only after its write has
+//! landed. A call that returns an error has written nothing and emitted
+//! nothing, so an indexer never sees an event for a change that did not
+//! happen.
 //!
-//! [`PriceVault::is_valid_at`] is the canonical expiry predicate.  It
-//! returns `true` iff `valid_from <= query_ts < valid_until`.  The upper
-//! bound is exclusive so two consecutive non-overlapping windows
-//! `[t, t+w)` and `[t+w, t+2w)` share no overlap.
+//! ## Error codes are ABI
 //!
-//! The `KovaraIndex` aggregation logic — and any sentinel daemon — must
-//! call `is_valid_at` (or perform equivalent bounds checks) before
-//! incorporating a price submission into an index update, to satisfy the
-//! "expired entries are excluded" requirement.
-//!
-//! [`PriceVault::get_valid`] combines `get` and `is_valid_at`: it loads a
-//! submission and returns `Some(submission)` only if it is currently fresh,
-//! `None` if it has expired or was never recorded.  This is the recommended
-//! call for consumers that want a single authoritative "is this price
-//! usable?" answer.
+//! [`Error`] is `#[repr(u32)]` and its discriminants are part of the contract
+//! ABI: deployed clients map integer codes back to meanings. They are
+//! **append-only**. A new condition gets the next free number; an existing
+//! number is never reused or renumbered, even if the condition it described is
+//! later removed.
+
+#![no_std]
+
+pub mod tip;
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, Address, Env, Symbol,
+    contract, contracterror, contractevent, contractimpl, contracttype, Address, Env, Symbol, Vec,
 };
 
-// ── Constants ─────────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
 /// Default validity window: 24 hours expressed in seconds.
 ///
-/// A price observation submitted without an explicit window request should
-/// use this default.  24 h is appropriate for daily cost-of-living basket
-/// items (bread, rent, transport) where intra-day volatility is minimal.
+/// A price observation submitted without an explicit window should use this.
+/// 24 h suits daily cost-of-living basket items (bread, rent, transport) where
+/// intra-day volatility is minimal.
 pub const DEFAULT_VALIDITY_WINDOW_SECS: u64 = 86_400;
 
-//! # Submission status model (issue #734)
-//!
-//! Every price submission now carries an explicit [`SubmissionStatus`] that
-//! moves through a strict, one-way state machine:
-//!
-//! ```text
-//! Pending ──► Verified
-//!         └─► Rejected
-//! ```
-//!
-//! - `Pending`  — the initial state of every freshly recorded submission.
-//! - `Verified` — the sentinel pool has reached quorum approval.
-//! - `Rejected` — the sentinel pool has reached quorum rejection, or the
-//!                submission has been invalidated by governance.
-//!
-//! Both `Verified` and `Rejected` are **terminal**: no further transition is
-//! allowed once either is reached.  An attempt to transition an already-
-//! terminal submission returns [`Error::InvalidTransition`].
-//!
-//! The state is stored as part of the [`PriceSubmission`] record so a single
-//! persistent-storage read returns both the price data and its current
-//! verification state — consistent with the acceptance criterion that API
-//! consumers can interpret statuses reliably without a second lookup.
-//!
-//! ## Transition enforcement
-//!
-//! [`PriceVault::set_status`] is the only public mutator of the status
-//! field.  It enforces:
-//! 1. The record exists (`Error::NotFound` otherwise).
-//! 2. The current status is `Pending` (`Error::InvalidTransition` if
-//!    already `Verified` or `Rejected`).
-//! 3. The caller passes a non-`Pending` target status — you cannot
-//!    re-set a submission to `Pending` (`Error::InvalidTransition`).
-//! 4. The caller has an authorized verifier address on the call
-//!    (`require_auth`).
+/// The schema version this build of `PriceVault` understands.
+pub const SCHEMA_VERSION: u32 = 1;
 
-use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, Address, Env, Symbol,
-//! # Historical price view functions (issue #743)
-//!
-//! Three deterministic, read-only entry points are added so that tooling,
-//! dashboards and sentinel oracle nodes can audit and inspect the on-chain
-//! price record:
-//!
-//! | Function | What it returns |
-//! |---|---|
-//! | [`PriceVault::get_history`] | All submissions for a `(country_iso, category)` pair, ordered by ascending `timestamp`. |
-//! | [`PriceVault::get_history_range`] | A bounded subset of the above, filtered to `[from_ts, to_ts]` inclusive. |
-//! | [`PriceVault::get_latest`] | The single most-recent submission for a `(country_iso, category)` pair, or `None`. |
-//!
-//! ## Storage layout extension
-//!
-//! The existing `DataKey::Price(country, category, timestamp)` keys remain
-//! unchanged — no existing records are modified.  A new
-//! `DataKey::SubmissionIndex(country, category)` key accumulates a
-//! `Vec<u64>` of every timestamp written for a given `(country, category)`
-//! pair, in insertion order.  The full list remains deterministic because
-//! Soroban persistent storage is immutable once written: re-submitting at
-//! the same timestamp is a no-op (the existing record wins, the index is not
-//! doubled).
-//!
-//! ## Query determinism
-//!
-//! All three view functions iterate the stored index and read records from
-//! `persistent` storage.  They never mutate state.  Identical contract state
-//! always produces identical return values, satisfying acceptance criterion 3.
+/// Default version of a category's metadata.
+pub const CATEGORY_VERSION: u32 = 1;
 
-use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, Address, Env, Symbol, Vec,
-};
+/// Length of a country submission-cap window, in seconds.
+pub const COUNTRY_CAP_WINDOW_SECS: u64 = 86_400;
 
-// ── Error codes ───────────────────────────────────────────────────────────────
+/// Largest price value accepted by [`SUBMIT_SCHEMA`] (fixed-point units).
+///
+/// The ceiling bounds how far one rogue submission can skew an index median.
+pub const MAX_PRICE: i128 = 1_000_000_000_000;
 
+/// Maximum entries returned by a bounded country or submitter history page.
+pub const MAX_HISTORY_PAGE_SIZE: u32 = 50;
+/// Maximum submitter-index entries processed by one cleanup call.
+pub const MAX_CLEANUP_PAGE_SIZE: u32 = 50;
+/// Maximum submitter-index entries inspected by one consistency call.
+pub const MAX_CONSISTENCY_PAGE_SIZE: u32 = 50;
+
+// ── Errors ───────────────────────────────────────────────────────────────────
+
+/// Errors returned by `PriceVault`.
+///
+/// Discriminants are append-only — see the ABI note in the module docs.
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Error {
-    /// The provided `valid_from` timestamp is zero or otherwise unusable.
+    /// `valid_from` is zero.
     InvalidTimestamp = 1,
-    // ── Schema validation errors (issue #739) ─────────────────────────────
-    /// A required field is missing (currently unused in the on-chain path
-    /// because all fields are positional, but exported for SDK consumers).
-    MissingRequiredField = 2,
+    /// `validity_window_secs` is zero, or `valid_from + window` overflows.
+    InvalidWindow = 2,
+    /// `from_ts > to_ts` in a range query.
+    InvalidRange = 3,
+    /// The country is not a supported ISO 3166-1 alpha-2 identifier.
+    InvalidCountry = 4,
+    /// The category is not a supported basket category identifier.
+    InvalidCategory = 5,
+    /// The requested status transition is not permitted.
+    InvalidTransition = 6,
+    /// No submission exists for the given key.
+    NotFound = 7,
+
+    // ── payload schema ───────────────────────────────────────────────────
+    /// A required field is missing.
+    MissingRequiredField = 8,
     /// A field value is below its declared minimum.
-    ValueBelowMinimum = 3,
+    ValueBelowMinimum = 9,
     /// A field value is above its declared maximum.
-    ValueAboveMaximum = 4,
-    /// A Symbol field is empty (length == 0).
-    EmptySymbol = 5,
-    /// A numeric field is negative where only non-negative values are
-    /// permitted.
-    NegativeNotAllowed = 6,
-    /// A numeric field is zero where only strictly positive values are
-    /// permitted.
-    ZeroNotAllowed = 7,
-    /// The schema version embedded in the payload does not match the
-    /// contract's current schema version.
-    SchemaMismatch = 8,
-    /// `from_ts` is greater than `to_ts` in a range query.
-    ///
-    /// Appended as 9 rather than reusing 2: `#[contracterror]` discriminants
-    /// are part of the contract ABI, so renumbering an existing variant would
-    /// silently change the code every deployed client already maps.
-    InvalidRange = 9,
+    ValueAboveMaximum = 10,
+    /// A `Symbol` field is empty.
+    EmptySymbol = 11,
+    /// A numeric field is negative where non-negative is required.
+    NegativeNotAllowed = 12,
+    /// A numeric field is zero where strictly positive is required.
+    ZeroNotAllowed = 13,
+    /// The payload's schema version is not the one this build understands.
+    SchemaMismatch = 14,
+
+    // ── guards ───────────────────────────────────────────────────────────
+    /// A price value was zero.
+    ZeroPrice = 15,
+    /// A price value was negative.
+    NegativePrice = 16,
+    /// A `u64` that must be positive was zero.
+    ZeroValue = 17,
+    /// An `i128` amount that must be positive was zero or negative.
+    NonPositiveAmount = 18,
+    /// An addition would overflow the target type.
+    ArithmeticOverflow = 19,
+    /// A multiplication would overflow the target type.
+    ArithmeticOverflowMul = 20,
+
+    // ── access control ───────────────────────────────────────────────────
+    /// The caller is not the contract admin.
+    Unauthorized = 21,
+    /// The country is not in the configured allowlist.
+    CountryNotAllowed = 22,
+    /// The category is not in the configured allowlist.
+    CategoryNotAllowed = 23,
+    /// The submitter may not write this category.
+    SubmitterNotAllowed = 24,
+    /// `initialize` was called more than once.
+    AlreadyInitialized = 25,
+    /// A bounded page size was zero or above its API-specific limit.
+    InvalidPageSize = 26,
+    /// Category is disabled by admin policy.
+    CategoryDisabled = 27,
+    /// Validity window exceeds the configured maximum.
+    WindowTooLong = 28,
+    /// A submission already exists for this key.
+    DuplicateSubmission = 29,
+    /// Submitted price exceeds the category-specific maximum (#1080).
+    CategoryPriceExceeded = 40,
+    /// History cursor version is not supported (#1083).
+    UnsupportedCursorVersion = 41,
+    /// Tip amount is zero (#1084).
+    TipAmountZero = 42,
+    /// Tip amount exceeds the configured maximum (#1084).
+    TipAmountTooLarge = 43,
+
+    // ── metadata corrections (#1078) ─────────────────────────────────────
+    /// A metadata correction would leave the record exactly as it is.
+    MetadataUnchanged = 44,
+    /// The record is in a terminal state, so its metadata is frozen.
+    RecordFinalized = 45,
+
+    // ── status reasons (#1079) ───────────────────────────────────────────
+    /// The status-change reason code is unknown, or does not fit the target
+    /// status.
+    InvalidStatusReason = 46,
+
+    // ── authorization revocation (#1082) ─────────────────────────────────
+    /// The submitter has no entry in the authorization policy.
+    AuthorizationNotFound = 47,
+    /// Revoking this entry would empty the policy, which means "unrestricted".
+    LastAuthorization = 48,
+    /// The category has been deprecated by the admin (CT-07).
+    CategoryDeprecated = 49,
+    /// The submission has not expired yet (CT-04).
+    SubmissionNotExpired = 50,
+    /// The country has reached its submission cap for the current window.
+    CountryCapExceeded = 49,
 }
 
-// ── payload module ────────────────────────────────────────────────────────────
-
-/// Schema validation for serialized payloads.
+/// Which categories one submitter is allowed to write.
 ///
-/// Every contract entry point that receives external input should:
-/// 1. Define a `*Payload` struct for its arguments.
-/// 2. Declare a `*_SCHEMA` constant (`&[Constraint]`).
-/// 3. Call `validate(&schema, &payload)?` before any auth check or
-///    state mutation.
+/// An **empty** `categories` list means "every category the registry accepts",
+/// which is what lets a deployment start open and be narrowed later without a
+/// storage migration.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Authorization {
+    /// The submitter this policy applies to.
+    pub submitter: Address,
+    /// Categories this submitter may write; empty means all of them.
+    pub categories: Vec<Symbol>,
+}
+
+// ── Identifier registry ──────────────────────────────────────────────────────
+
+/// The set of country and basket-category identifiers the protocol understands.
+///
+/// The registry is deliberately **not** encoded in any storage key. Every stored
+/// record references an identifier by `Symbol`, and the identifier is checked
+/// against this registry at the contract boundary, so adding a country or a
+/// category later is a code change that leaves previously stored records — and
+/// their keys — untouched.
+pub mod registry {
+    use soroban_sdk::{Env, Symbol, Vec};
+
+    /// Supported ISO 3166-1 alpha-2 country codes.
+    pub const COUNTRY_CODES: &[&str] = &[
+        "US", "GB", "NG", "KE", "IN", "BR", "DE", "FR", "JP", "CN", "ZA", "GH", "EG", "TZ", "UG",
+        "ET", "PH", "ID", "MX", "AR",
+    ];
+
+    /// Supported cost-of-living basket categories.
+    pub const CATEGORIES: &[&str] = &["Food", "Rent", "Transport", "Utilities", "Health"];
+
+    /// Version of the identifier registry.
+    ///
+    /// Bump this when an identifier is added or removed so clients and indexers
+    /// can tell which registry a deployment was built against.
+    pub const VERSION: u32 = 1;
+
+    /// Every supported country code, as `Symbol`s.
+    pub fn countries(env: &Env) -> Vec<Symbol> {
+        let mut codes = Vec::new(env);
+        for code in COUNTRY_CODES.iter() {
+            codes.push_back(Symbol::new(env, code));
+        }
+        codes
+    }
+
+    /// Every supported basket category, as `Symbol`s.
+    pub fn categories(env: &Env) -> Vec<Symbol> {
+        let mut keys = Vec::new(env);
+        for key in CATEGORIES.iter() {
+            keys.push_back(Symbol::new(env, key));
+        }
+        keys
+    }
+
+    /// Whether `country_iso` is a supported ISO 3166-1 alpha-2 identifier.
+    pub fn is_supported_country(env: &Env, country_iso: &Symbol) -> bool {
+        COUNTRY_CODES
+            .iter()
+            .any(|code| &Symbol::new(env, code) == country_iso)
+    }
+
+    /// Whether `category` is a supported basket category identifier.
+    pub fn is_supported_category(env: &Env, category: &Symbol) -> bool {
+        CATEGORIES
+            .iter()
+            .any(|key| &Symbol::new(env, key) == category)
+    }
+}
+
+// ── Fail-safe arithmetic guards ──────────────────────────────────────────────
+
+/// Centralised arithmetic safety guards.
+///
+/// Every guard is a pure function returning `Err` rather than panicking. A
+/// panic in a Soroban contract aborts the transaction without emitting an error
+/// code, burning caller fees and leaving no diagnosable trace — so overflow and
+/// bad input are always values, never faults.
+pub mod guards {
+    use super::Error;
+
+    /// Reject a price value that is zero or negative.
+    #[inline]
+    pub fn require_positive_price(value: i128) -> Result<(), Error> {
+        if value < 0 {
+            return Err(Error::NegativePrice);
+        }
+        if value == 0 {
+            return Err(Error::ZeroPrice);
+        }
+        Ok(())
+    }
+
+    /// Reject a `u64` value that is zero.
+    #[inline]
+    pub fn require_positive_u64(value: u64) -> Result<(), Error> {
+        if value == 0 {
+            return Err(Error::ZeroValue);
+        }
+        Ok(())
+    }
+
+    /// Reject an `i128` amount that is zero or negative.
+    #[inline]
+    pub fn require_positive_i128(amount: i128) -> Result<(), Error> {
+        if amount <= 0 {
+            return Err(Error::NonPositiveAmount);
+        }
+        Ok(())
+    }
+
+    /// Checked `u64` addition.
+    #[inline]
+    pub fn checked_add_u64(a: u64, b: u64) -> Result<u64, Error> {
+        a.checked_add(b).ok_or(Error::ArithmeticOverflow)
+    }
+
+    /// Checked `i128` addition.
+    #[inline]
+    pub fn checked_add_i128(a: i128, b: i128) -> Result<i128, Error> {
+        a.checked_add(b).ok_or(Error::ArithmeticOverflow)
+    }
+
+    /// Checked `i128` multiplication.
+    #[inline]
+    pub fn checked_mul_i128(a: i128, b: i128) -> Result<i128, Error> {
+        a.checked_mul(b).ok_or(Error::ArithmeticOverflowMul)
+    }
+}
+
+// ── Payload schema validation ────────────────────────────────────────────────
+
+/// Schema validation for external payloads.
+///
+/// Every entry point that receives external input should:
+/// 1. define a `*Payload` struct for its arguments,
+/// 2. declare a `*_SCHEMA` constant (`&[Constraint]`),
+/// 3. call `validate(&schema, &payload)?` **before** any auth check or state
+///    mutation.
 pub mod payload {
     use super::Error;
     use soroban_sdk::Symbol;
-
-    // ── Field kinds ───────────────────────────────────────────────────────
 
     /// Discriminant for the type of a validated field.
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -275,43 +364,33 @@ pub mod payload {
         Symbol,
     }
 
-    // ── Constraint ────────────────────────────────────────────────────────
-
     /// A single named constraint applied to a payload field.
     ///
-    /// Constraints are evaluated in declaration order.  The first failing
-    /// constraint causes `validate` to return `Err` immediately — there is
-    /// no accumulation of errors, which is consistent with how Soroban
-    /// contracts communicate failures to callers.
+    /// Constraints are evaluated in declaration order and the first failure
+    /// returns immediately.
     #[derive(Copy, Clone, Debug)]
     pub enum Constraint {
         /// The `u64` field must be strictly greater than zero.
         U64NonZero,
         /// The `u64` field must be at most this value.
         U64Max(u64),
-        /// The `i128` field must be greater than zero.
+        /// The `i128` field must be strictly positive.
         I128Positive,
-        /// The `i128` field must be greater than or equal to zero.
+        /// The `i128` field must be zero or positive.
         I128NonNegative,
         /// The `i128` field must be at most this value.
         I128Max(i128),
-        /// The `Symbol` field must have at least one character.
+        /// The `Symbol` fields must each have at least one character.
         SymbolNonEmpty,
-        /// The schema version embedded in the payload must equal this value.
+        /// The payload's schema version must equal this value.
         SchemaVersion(u32),
     }
 
-    // ── SubmitPayload ─────────────────────────────────────────────────────
-
-    /// A plain-data view of the `PriceVault::submit` arguments.
-    ///
-    /// Decoupling validation from the Soroban `Env` and `Address` types
-    /// keeps `validate` a pure function — no SDK imports needed in the
-    /// validation logic itself, no mock environment required in tests.
+    /// A plain-data view of the `submit` arguments.
     pub struct SubmitPayload<'a> {
-        /// ISO country code (e.g. "NG", "KE").
+        /// ISO country code (e.g. `"NG"`).
         pub country_iso: &'a Symbol,
-        /// Basket category (e.g. "Food", "Rent").
+        /// Basket category (e.g. `"Food"`).
         pub category: &'a Symbol,
         /// Price value in the smallest fixed-point unit.
         pub value: i128,
@@ -321,21 +400,9 @@ pub mod payload {
         pub schema_version: u32,
     }
 
-    // ── validate ──────────────────────────────────────────────────────────
-
-    /// Apply a schema (ordered list of [`Constraint`]s) to a
-    /// [`SubmitPayload`].
-    ///
-    /// Returns `Ok(())` when every constraint passes, or
-    /// `Err(Error::*)` on the first failing constraint.
-    ///
-    /// The function is `#[inline]` so the optimiser can fold constant
-    /// schemas fully at the call site in release builds.
+    /// Apply `schema` to `payload`, returning the first failing constraint.
     #[inline]
-    pub fn validate(
-        schema: &[Constraint],
-        payload: &SubmitPayload<'_>,
-    ) -> Result<(), Error> {
+    pub fn validate(schema: &[Constraint], payload: &SubmitPayload<'_>) -> Result<(), Error> {
         for constraint in schema {
             match constraint {
                 Constraint::U64NonZero => {
@@ -367,10 +434,13 @@ pub mod payload {
                     }
                 }
                 Constraint::SymbolNonEmpty => {
-                    // Soroban Symbol::len() returns the number of characters.
-                    // A zero-length Symbol is rejected as it would produce an
-                    // unresolvable storage key.
-                    if payload.country_iso.len() == 0 || payload.category.len() == 0 {
+                    // A zero-length Symbol would produce an unresolvable key.
+                    // The empty symbol is always the small-symbol encoding with
+                    // an empty body, so comparing raw payloads needs no `Env`.
+                    let empty = soroban_sdk::symbol_short!("").to_val().get_payload();
+                    if payload.country_iso.to_val().get_payload() == empty
+                        || payload.category.to_val().get_payload() == empty
+                    {
                         return Err(Error::EmptySymbol);
                     }
                 }
@@ -385,313 +455,556 @@ pub mod payload {
     }
 }
 
-// ── Schema constant ───────────────────────────────────────────────────────────
-
 /// The schema applied to every `PriceVault::submit` call.
 ///
-/// Constraints are evaluated left-to-right; the first failure is returned.
-/// The ordering is chosen so that the cheapest checks (integer bounds) run
-/// before the more expensive ones (Symbol length).
-const SUBMIT_SCHEMA: &[payload::Constraint] = &[
-    // Timestamp must be a positive u64.
+/// Ordered cheapest-first: integer bounds run before `Symbol` length checks.
+pub const SUBMIT_SCHEMA: &[payload::Constraint] = &[
     payload::Constraint::U64NonZero,
-    // Price must be strictly positive.
     payload::Constraint::I128Positive,
-    // Price must not exceed the operational ceiling (1 billion in fixed-point
-    // units prevents absurd index skew from rogue submissions).
-    payload::Constraint::I128Max(1_000_000_000_000),
-    // Country and category symbols must not be empty strings.
+    payload::Constraint::I128Max(MAX_PRICE),
     payload::Constraint::SymbolNonEmpty,
-    // Schema version must match this build.
-    payload::Constraint::SchemaVersion(1),
+    payload::Constraint::SchemaVersion(SCHEMA_VERSION),
 ];
 
-/// The schema version this build of PriceVault understands.
-pub const SCHEMA_VERSION: u32 = 1;
-    /// A price value was zero; zero prices corrupt the index median.
-    ZeroPrice = 2,
-    /// A price value was negative; negative prices are nonsensical for
-    /// cost-of-living observations.
-    NegativePrice = 3,
-    /// A u64 value that must be positive was zero.
-    ZeroValue = 4,
-    /// An i128 value that must be positive was zero or negative.
-    NonPositiveAmount = 5,
-    /// An arithmetic addition would overflow the target type.
-    ArithmeticOverflow = 6,
-    /// An arithmetic multiplication would overflow the target type.
-    ArithmeticOverflowMul = 7,
-}
+// ── Status-change reason codes (#1079) ───────────────────────────────────────
 
-// ── Fail-safe arithmetic guards (issue #728) ──────────────────────────────────
-
-/// Centralised arithmetic safety guards.
+/// Bounded reason codes attached to a moderation-driven status change.
 ///
-/// Every public contract entry point that performs arithmetic or stores a
-/// value that is constrained to a numeric range calls one of these guards
-/// before mutating state.  Returning `Err` rather than panicking is
-/// mandatory in Soroban: a panic aborts the transaction without emitting
-/// an error code, making debugging impossible and burning caller fees.
-pub mod guards {
-    use super::Error;
+/// Codes are `u32` on the wire so an audit consumer can store them without a
+/// schema upgrade, and are validated against this fixed table before auth and
+/// before storage. Like [`Error`] discriminants they are ABI: append-only,
+/// never renumbered. `0` is reserved for "no reason given" and is only ever
+/// produced by the legacy [`PriceVault::set_status`] entry point — a caller
+/// cannot pass it explicitly.
+pub mod status_reason {
+    use super::SubmissionStatus;
 
-    /// Reject a price value that is zero or negative.
+    /// No reason supplied (legacy `set_status`). Never accepted as input.
+    pub const UNSPECIFIED: u32 = 0;
+    /// Verifier quorum approved the observation.
+    pub const QUORUM_APPROVED: u32 = 1;
+    /// Verifier quorum rejected the observation.
+    pub const QUORUM_REJECTED: u32 = 2;
+    /// The value is a statistical outlier for its country and category.
+    pub const OUTLIER_VALUE: u32 = 3;
+    /// The observation duplicates evidence already on record.
+    pub const DUPLICATE_EVIDENCE: u32 = 4;
+    /// The observation was stale when it was reviewed.
+    pub const STALE_OBSERVATION: u32 = 5;
+    /// The submitter breached the submission policy.
+    pub const SUBMITTER_MISCONDUCT: u32 = 6;
+    /// Governance decided the outcome directly.
+    pub const GOVERNANCE_OVERRIDE: u32 = 7;
+
+    /// Largest assigned reason code.
+    pub const MAX: u32 = GOVERNANCE_OVERRIDE;
+
+    /// Whether `reason` is a known code that can justify moving a record to
+    /// `target`.
     ///
-    /// Zero prices are excluded because they would skew a trimmed-median
-    /// to zero, producing a nonsensical index value.  Negative prices are
-    /// structurally invalid for cost-of-living observations.
-    ///
-    /// # Errors
-    /// * [`Error::ZeroPrice`] — `value == 0`
-    /// * [`Error::NegativePrice`] — `value < 0`
-    #[inline]
-    pub fn require_positive_price(value: i128) -> Result<(), Error> {
-        if value < 0 {
-            return Err(Error::NegativePrice);
+    /// An approval reason cannot justify a rejection and vice versa, so an
+    /// audit trail can never read "rejected because quorum approved".
+    /// `GOVERNANCE_OVERRIDE` fits either terminal state; nothing justifies a
+    /// move to `Pending`, which is never a valid target anyway.
+    pub fn allows(reason: u32, target: SubmissionStatus) -> bool {
+        match (reason, target) {
+            (QUORUM_APPROVED, SubmissionStatus::Verified) => true,
+            (
+                QUORUM_REJECTED
+                | OUTLIER_VALUE
+                | DUPLICATE_EVIDENCE
+                | STALE_OBSERVATION
+                | SUBMITTER_MISCONDUCT,
+                SubmissionStatus::Rejected,
+            ) => true,
+            (GOVERNANCE_OVERRIDE, SubmissionStatus::Verified | SubmissionStatus::Rejected) => true,
+            _ => false,
         }
-        if value == 0 {
-            return Err(Error::ZeroPrice);
-        }
-        Ok(())
     }
-
-    /// Reject a `u64` value that is zero.
-    ///
-    /// Used for timestamps, counts, and any other `u64` field that must be
-    /// strictly positive.
-    ///
-    /// # Errors
-    /// * [`Error::ZeroValue`] — `value == 0`
-    #[inline]
-    pub fn require_positive_u64(value: u64) -> Result<(), Error> {
-        if value == 0 {
-            return Err(Error::ZeroValue);
-        }
-        Ok(())
-    }
-
-    /// Reject an `i128` amount that is zero or negative.
-    ///
-    /// Used for stake and reward amounts that must represent a meaningful
-    /// positive quantity.
-    ///
-    /// # Errors
-    /// * [`Error::NonPositiveAmount`] — `amount <= 0`
-    #[inline]
-    pub fn require_positive_i128(amount: i128) -> Result<(), Error> {
-        if amount <= 0 {
-            return Err(Error::NonPositiveAmount);
-        }
-        Ok(())
-    }
-
-    /// Perform a checked `u64` addition, returning `Error::ArithmeticOverflow`
-    /// instead of wrapping or panicking.
-    ///
-    /// # Errors
-    /// * [`Error::ArithmeticOverflow`] — the result would exceed `u64::MAX`.
-    #[inline]
-    pub fn checked_add_u64(a: u64, b: u64) -> Result<u64, Error> {
-        a.checked_add(b).ok_or(Error::ArithmeticOverflow)
-    }
-
-    /// Perform a checked `i128` addition, returning `Error::ArithmeticOverflow`
-    /// instead of wrapping or panicking.
-    ///
-    /// # Errors
-    /// * [`Error::ArithmeticOverflow`] — the result would exceed `i128::MAX`
-    ///   or fall below `i128::MIN`.
-    #[inline]
-    pub fn checked_add_i128(a: i128, b: i128) -> Result<i128, Error> {
-        a.checked_add(b).ok_or(Error::ArithmeticOverflow)
-    }
-
-    /// Perform a checked `i128` multiplication, returning
-    /// `Error::ArithmeticOverflowMul` instead of wrapping or panicking.
-    ///
-    /// # Errors
-    /// * [`Error::ArithmeticOverflowMul`] — the result would overflow `i128`.
-    #[inline]
-    pub fn checked_mul_i128(a: i128, b: i128) -> Result<i128, Error> {
-        a.checked_mul(b).ok_or(Error::ArithmeticOverflowMul)
-    }
-    /// `validity_window_secs` is zero, or `valid_from + window` would
-    /// overflow `u64`.
-    InvalidWindow = 2,
-    /// The requested state transition is not permitted.
-    ///
-    /// Fires when:
-    /// - transitioning a `Verified` or `Rejected` submission (terminal state),
-    /// - attempting to set status back to `Pending`.
-    InvalidTransition = 2,
-    /// The submission does not exist.
-    NotFound = 3,
 }
 
-// ── Status enum (issue #734) ──────────────────────────────────────────────────
+// ── Access control ───────────────────────────────────────────────────────────
+
+/// The configured admin, if any.
+fn load_admin(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&DataKey::Admin)
+}
+
+/// Reject a caller that is not the configured admin, then require its auth.
+///
+/// Checking the stored address *before* `require_auth` means an unauthorised
+/// caller is refused on one cheap storage read instead of paying for an auth
+/// prompt it could never satisfy. An unconfigured vault has no admin, so every
+/// admin call is refused — there is no fallback to whoever signs.
+fn require_admin(env: &Env, actor: &Address) -> Result<(), Error> {
+    match load_admin(env) {
+        Some(admin) if admin == *actor => {
+            actor.require_auth();
+            Ok(())
+        }
+        _ => Err(Error::Unauthorized),
+    }
+}
+
+/// Whether `country` passes the configured country allowlist.
+///
+/// An empty allowlist imposes no restriction: the static [`registry`] has
+/// already vetted the identifier.
+fn country_allowed(env: &Env, country: &Symbol) -> bool {
+    let list: Vec<Symbol> = env
+        .storage()
+        .instance()
+        .get(&DataKey::CountryAllowlist)
+        .unwrap_or_else(|| Vec::new(env));
+    list.is_empty() || list.iter().any(|entry| &entry == country)
+}
+
+/// Whether `category` passes the configured category allowlist.
+///
+/// Empty means unrestricted; see [`country_allowed`].
+fn category_allowed(env: &Env, category: &Symbol) -> bool {
+    let list: Vec<Symbol> = env
+        .storage()
+        .instance()
+        .get(&DataKey::CategoryAllowlist)
+        .unwrap_or_else(|| Vec::new(env));
+    list.is_empty() || list.iter().any(|entry| &entry == category)
+}
+
+/// Whether `submitter` may write `category` under the configured policy.
+///
+/// Empty policy means unrestricted. Otherwise the submitter needs an entry, and
+/// that entry's `categories` must be empty (all categories) or contain
+/// `category`. An entry that does not cover the category is a refusal, not a
+/// fall-through to the next entry — otherwise a submitter with a narrow grant
+/// could be widened by a later duplicate entry for the same address.
+fn submitter_allowed(env: &Env, submitter: &Address, category: &Symbol) -> bool {
+    let policy: Vec<Authorization> = env
+        .storage()
+        .instance()
+        .get(&DataKey::Authorizations)
+        .unwrap_or_else(|| Vec::new(env));
+    if policy.is_empty() {
+        return true;
+    }
+    for entry in policy.iter() {
+        if &entry.submitter == submitter {
+            return entry.categories.is_empty()
+                || entry.categories.iter().any(|c| &c == category);
+        }
+    }
+    false
+}
+
+// ── Submission status ────────────────────────────────────────────────────────
 
 /// Lifecycle state of a single price submission.
 ///
-/// The state machine is strictly one-way:
-///
 /// ```text
-/// Pending ──► Verified
-///         └─► Rejected
+/// Pending ──► Verified   (terminal)
+///         └─► Rejected   (terminal)
 /// ```
-///
-/// Both [`SubmissionStatus::Verified`] and [`SubmissionStatus::Rejected`] are
-/// terminal — no further transition is accepted once either is stored.
-///
-/// Consumers that interpret status values — sentinel daemons, API response
-/// serializers, SDK clients — should match exhaustively on all three variants
-/// so they remain correct when additional variants are added in a future
-/// schema version.
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SubmissionStatus {
-    /// The submission has been recorded and is awaiting verifier votes.
+    /// Recorded, awaiting verifier votes.
     Pending = 0,
-    /// The sentinel pool reached quorum approval; this submission is
-    /// accepted as a valid price observation.
+    /// Quorum approval; accepted as a valid price observation.
     Verified = 1,
-    /// The sentinel pool reached quorum rejection, or the submission was
-    /// invalidated by a governance actor.
+    /// Quorum rejection, or invalidated by governance.
     Rejected = 2,
 }
 
 impl SubmissionStatus {
-    /// Returns `true` for terminal states from which no further transition
-    /// is valid.
+    /// Whether this state absorbs: no transition leaves it.
     #[inline]
     pub fn is_terminal(self) -> bool {
         matches!(self, SubmissionStatus::Verified | SubmissionStatus::Rejected)
     }
+
+    /// Whether `self -> next` is a permitted transition.
+    ///
+    /// Exactly one edge exists: `Pending -> {Verified, Rejected}`. Encoding
+    /// this as a function means the table lives in one place, so `set_status`
+    /// and any future consumer cannot drift apart.
+    #[inline]
+    pub fn can_transition_to(self, next: SubmissionStatus) -> bool {
+        matches!(
+            (self, next),
+            (SubmissionStatus::Pending, SubmissionStatus::Verified)
+                | (SubmissionStatus::Pending, SubmissionStatus::Rejected)
+        )
+    }
 }
 
-// ── Storage keys ──────────────────────────────────────────────────────────────
+// ── Storage keys ─────────────────────────────────────────────────────────────
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DataKey {
-    /// `(country_iso, category, valid_from)` → [`PriceSubmission`].
-    ///
-    /// The storage key uses `valid_from` (the observation timestamp) to
-    /// match the pre-existing scheme and remain backward-compatible with
-    /// any index built on that triple.
+    /// `(country_iso, category, valid_from)` → `PriceSubmission`.
     Price(Symbol, Symbol, u64),
-
-    /// `(country_iso, category)` → `Vec<u64>` of timestamps, in insertion
-    /// order.  Used by the historical view functions to enumerate records
-    /// without a full-storage scan.
+    /// `(country_iso, category)` → `Vec<u64>` timestamps.
     SubmissionIndex(Symbol, Symbol),
+    /// Admin address used for configuration.
+    Admin,
+    /// `submitter` → `Vec<SubmitterEntry>`.
+    SubmitterIndex(Address),
+    /// Longest allowed validity window.
+    MaxValidityWindow,
+    /// Category enabled/disabled policy.
+    CategoryPolicy(Symbol),
+    /// Submitter allowed/denied policy.
+    SubmitterPolicy(Address),
+    /// Allowed countries.
+    CountryAllowlist,
+    /// Allowed categories.
+    CategoryAllowlist,
+    /// Category max price override (#1080).
+    CategoryMaxPrice(Symbol),
+    /// Submitter authorizations.
+    Authorizations,
+    /// Category deprecation policy (CT-07).
+    CategoryDeprecatedState(Symbol),
+    /// Cumulative cleanup progress for a submitter index (CT-10).
+    CleanupProgress(Address),
+    /// Country-level submission cap per ledger window.
+    CountrySubmissionCap(Symbol),
+    /// Submission count and window start for a country.
+    CountryWindowCount(Symbol),
+    /// Category metadata version.
+    CategoryVersion(Symbol),
 }
 
-// ── Domain types ──────────────────────────────────────────────────────────────
+// ── Domain types ─────────────────────────────────────────────────────────────
 
 /// A single raw price submission with an attached validity window.
-///
-/// The window `[valid_from, valid_until)` defines the interval during which
-/// this submission is considered a fresh price observation.  After
-/// `valid_until` the record remains in persistent storage (for historical
-/// audit) but is excluded from any live aggregation.
-/// A single raw price submission.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PriceSubmission {
     /// The submitting oracle/operator address.
     pub submitter: Address,
-    /// ISO country code (topic-style, kept readable for indexing).
+    /// ISO country code, kept readable for indexing.
     pub country_iso: Symbol,
-    /// The price category, e.g. `bread` or `rent`.
+    /// The price category, e.g. `Food` or `Rent`.
     pub category: Symbol,
-    /// Unverified raw price in the smallest fixed-point unit.
-    ///
-    /// Validated by [`guards::require_positive_price`]: must be `> 0`.
+    /// Raw price in the smallest fixed-point unit. Must be `> 0`.
     pub value: i128,
-    /// The ledger timestamp at which this observation was made.
-    ///
-    /// Also the start of the validity window and the storage key component.
+    /// Start of the validity window; also the storage key component.
     pub valid_from: u64,
-    /// The ledger timestamp after which this observation is considered stale
-    /// (`valid_from + validity_window_secs`, exclusive upper bound).
-    ///
-    /// Once the current ledger timestamp reaches or exceeds `valid_until`,
-    /// `is_valid_at` returns `false` and `get_valid` returns `None`.
+    /// Exclusive expiry timestamp (`valid_from + validity_window_secs`).
     pub valid_until: u64,
-    /// Native timestamp of the observation.
-    ///
-    /// Validated by [`guards::require_positive_u64`]: must be `> 0`.
+    /// Observation timestamp. Mirrors `valid_from`.
     pub timestamp: u64,
-    /// Current lifecycle state of this submission.
-    ///
-    /// Set to [`SubmissionStatus::Pending`] at creation.  Transitions to
-    /// [`SubmissionStatus::Verified`] or [`SubmissionStatus::Rejected`] via
-    /// [`PriceVault::set_status`].  Both non-`Pending` states are terminal.
+    /// Current lifecycle state. `Pending` at creation.
     pub status: SubmissionStatus,
+    /// Category metadata version at submission time.
+    pub category_version: u32,
 }
 
 impl PriceSubmission {
-    /// Returns `true` iff `query_ts` falls within `[valid_from, valid_until)`.
-    ///
-    /// The lower bound is inclusive (a submission is immediately valid at the
-    /// moment it is observed).  The upper bound is exclusive so consecutive
-    /// non-overlapping windows share no ambiguous boundary.
+    /// Whether `query_ts` falls within `[valid_from, valid_until)`.
     #[inline]
     pub fn is_valid_at(&self, query_ts: u64) -> bool {
         query_ts >= self.valid_from && query_ts < self.valid_until
     }
 }
 
-// ── Contract ──────────────────────────────────────────────────────────────────
+/// Expiry view for a stored submission at a query timestamp (CT-04).
+/// Expiry view for a stored submission at a query timestamp.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExpiryStatus {
+    pub status: SubmissionStatus,
+    pub valid_until: u64,
+    pub is_fresh: bool,
+    pub is_expired: bool,
+}
+
+/// One item in a batch status update.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StatusUpdate {
+    pub country_iso: Symbol,
+    pub category: Symbol,
+    pub timestamp: u64,
+    pub new_status: SubmissionStatus,
+}
+
+/// Submission count for a country within a rolling ledger window.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CountryWindow {
+    pub window_start: u64,
+    pub count: u32,
+}
+
+/// One entry in a submitter's append-only index.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubmitterEntry {
+    pub country_iso: Symbol,
+    pub category: Symbol,
+    pub timestamp: u64,
+}
+
+/// Current version of [`HistoryCursor`].
+pub const HISTORY_CURSOR_VERSION: u32 = 1;
+
+/// Versioned history cursor (#1083 / CT-012).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HistoryCursor {
+    pub version: u32,
+    pub offset: u32,
+}
+
+impl HistoryCursor {
+    #[inline]
+    pub fn new(offset: u32) -> Self {
+        Self {
+            version: HISTORY_CURSOR_VERSION,
+            offset,
+        }
+    }
+
+    /// The cursor's offset, or [`Error::UnsupportedCursorVersion`].
+    pub fn validate(self) -> Result<u32, Error> {
+        if self.version != HISTORY_CURSOR_VERSION {
+            return Err(Error::UnsupportedCursorVersion);
+        }
+        Ok(self.offset)
+    }
+}
+
+/// A bounded page of submissions.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HistoryPage {
+    pub submissions: Vec<PriceSubmission>,
+    pub next_cursor: HistoryCursor,
+    pub has_more: bool,
+}
+
+/// Result of a bounded submitter-index cleanup page.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CleanupReport {
+    pub removed_count: u32,
+    pub next_cursor: u32,
+    pub has_more: bool,
+}
+
+/// Result of a bounded index-consistency page.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexConsistencyReport {
+    pub checked_count: u32,
+    pub missing_count: u32,
+    pub consistent: bool,
+    pub next_cursor: u32,
+    pub has_more: bool,
+}
+
+/// Cumulative progress of repeated cleanup calls for one submitter (CT-10).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CleanupProgress {
+    pub total_entries: u32,
+    pub scanned_count: u32,
+    pub removed_count: u32,
+    pub remaining_count: u32,
+    pub next_cursor: u32,
+    pub completed: bool,
+}
+
+// ── Events ───────────────────────────────────────────────────────────────────
+
+/// Emitted after a price submission is recorded.
+///
+/// `country_iso` and `category` are **topics** — the two dimensions an indexer
+/// filters on. The body carries the rest of the metadata so an indexer can
+/// build its record from the event alone. A refused submission emits nothing.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PriceSubmitted {
+    #[topic]
+    pub country_iso: Symbol,
+    #[topic]
+    pub category: Symbol,
+    pub submitter: Address,
+    pub value: i128,
+    pub valid_from: u64,
+    pub valid_until: u64,
+    pub status: SubmissionStatus,
+    pub schema_version: u32,
+}
+
+/// Emitted after a submission's status changes.
+///
+/// The record is addressed by `country_iso` (topic), `category` (topic) and
+/// `timestamp`; `prior_status` and `new_status` give the transition; `actor`
+/// is the address whose `require_auth` authorised it; `reason` is the
+/// validated [`status_reason`] code (#1079), or
+/// [`status_reason::UNSPECIFIED`] when the change came through the legacy
+/// [`PriceVault::set_status`].
+///
+/// Published only after the record has been written. A refused transition
+/// emits nothing.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StatusChanged {
+    #[topic]
+    pub country_iso: Symbol,
+    #[topic]
+    pub category: Symbol,
+    pub timestamp: u64,
+    pub actor: Address,
+    pub prior_status: SubmissionStatus,
+    pub new_status: SubmissionStatus,
+    pub reason: u32,
+}
+
+/// Emitted after an admin corrects a submission's metadata (#1078).
+///
+/// The record is addressed by `country_iso` (topic), `category` (topic) and
+/// `timestamp`. Both the prior and the corrected validity bound are carried, so
+/// an indexer can update a cached record — and an auditor can see what was
+/// overwritten — from the event alone.
+///
+/// Published only after the corrected record has been written. A refused
+/// correction writes nothing and emits nothing.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MetadataCorrected {
+    #[topic]
+    pub country_iso: Symbol,
+    #[topic]
+    pub category: Symbol,
+    pub timestamp: u64,
+    pub actor: Address,
+    pub prior_valid_until: u64,
+    pub new_valid_until: u64,
+}
+
+/// Emitted when an admin revokes one submitter's authorization (#1082).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthorizationRevoked {
+    #[topic]
+    pub submitter: Address,
+    pub admin: Address,
+    /// Categories the revoked entry granted; empty meant "every category".
+    pub categories: Vec<Symbol>,
+}
+
+/// Emitted when a country leaves the allowlist (#1081).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CountryAllowlistRemoved {
+    #[topic]
+    pub country_iso: Symbol,
+    pub admin: Address,
+}
+
+/// Emitted when a category leaves the allowlist (#1081).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CategoryAllowlistRemoved {
+    #[topic]
+    pub category: Symbol,
+    pub admin: Address,
+}
+
+/// Emitted when the configured maximum validity window changes.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidityWindowPolicyUpdated {
+    #[topic]
+    pub actor: Address,
+    /// The new maximum, or `None` meaning unbounded.
+    pub max_validity_window_secs: Option<u64>,
+}
+
+/// Emitted when a category is enabled or disabled.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CategoryPolicyUpdated {
+    #[topic]
+    pub actor: Address,
+    #[topic]
+    pub category: Symbol,
+    pub enabled: bool,
+}
+
+/// Emitted when a stored submission is observed past its expiry (CT-04).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubmissionExpired {
+    #[topic]
+    pub country_iso: Symbol,
+    #[topic]
+    pub category: Symbol,
+    pub submitter: Address,
+    pub timestamp: u64,
+    pub valid_until: u64,
+}
+
+/// Emitted when an admin deprecates or restores a category (CT-07).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CategoryDeprecationUpdated {
+    #[topic]
+    pub actor: Address,
+    #[topic]
+    pub category: Symbol,
+    pub deprecated: bool,
+}
+
+/// Emitted when a submitter is allowed or denied.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubmitterPolicyUpdated {
+    #[topic]
+    pub actor: Address,
+    #[topic]
+    pub submitter: Address,
+    pub allowed: bool,
+}
+
+// ── Contract ─────────────────────────────────────────────────────────────────
 
 #[contract]
 pub struct PriceVault;
 
 #[contractimpl]
 impl PriceVault {
-    // ── Mutating entry points ─────────────────────────────────────────────
+    // ── Mutating entry points ────────────────────────────────────────────
 
-    /// Record a raw price submission with an explicit validity window.
+    /// # Record a raw price submission
     ///
-    /// `valid_from` is the observation timestamp (storage key component).
-    /// `validity_window_secs` defines how long the submission is considered
-    /// fresh.  [`DEFAULT_VALIDITY_WINDOW_SECS`] (86 400 s) is recommended
-    /// for daily basket observations.
+    /// `valid_from` is the observation timestamp (and the storage key
+    /// component). `validity_window_secs` is how long the submission stays
+    /// fresh.
     ///
-    /// # Errors
-    /// * [`Error::InvalidTimestamp`] — `valid_from` is zero.
-    /// * [`Error::InvalidWindow`] — `validity_window_secs` is zero, or
-    ///   `valid_from + validity_window_secs` overflows `u64`.
-    /// Record a raw price submission with an initial status of `Pending`.
-    /// Record a raw price submission.
-    ///
-    /// The payload is validated against [`SUBMIT_SCHEMA`] before `require_auth`
-    /// and before any storage access.  Invalid payloads are rejected at the
-    /// gate with a specific error code — no auth side-effects, no partial
-    /// writes.
+    /// Every step before auth is a pure predicate — see the module docs. If a
+    /// record already exists for the same `(country_iso, category, valid_from)`
+    /// triple the call is refused with [`Error::DuplicateSubmission`].
     ///
     /// # Errors
-    /// * [`Error::ZeroNotAllowed`] — `timestamp` or `value` is zero.
-    /// * [`Error::NegativeNotAllowed`] — `value` is negative.
-    /// * [`Error::ValueAboveMaximum`] — `value` exceeds the schema ceiling.
-    /// * [`Error::EmptySymbol`] — `country_iso` or `category` is empty.
-    /// * [`Error::SchemaMismatch`] — caller's schema version ≠ 1.
-    /// # Validation (issue #728)
-    /// All numeric inputs are validated through the [`guards`] module:
-    /// - `value` must be strictly positive (`> 0`).
-    /// - `timestamp` must be strictly positive (`> 0`).
-    ///
-    /// # Errors
-    /// * [`Error::InvalidTimestamp`] — `timestamp` is zero.
-    /// * [`Error::ZeroPrice`] — `value` is zero.
-    /// * [`Error::NegativePrice`] — `value` is negative.
-    /// If a submission already exists for the same `(country_iso, category,
-    /// timestamp)` triple the call is a no-op: the existing record is kept
-    /// and the timestamp index is not duplicated.  This guarantees that
-    /// replaying the same transaction never corrupts the historical index.
-    ///
-    /// # Errors
-    /// * [`Error::InvalidTimestamp`] — `timestamp` is zero.
+    /// * [`Error::InvalidCountry`] / [`Error::InvalidCategory`] — not a
+    ///   registry identifier.
+    /// * [`Error::CountryNotAllowed`] / [`Error::CategoryNotAllowed`] /
+    ///   [`Error::SubmitterNotAllowed`] — refused by the allowlists or policy.
+    /// * [`Error::CategoryPriceExceeded`] — above the category ceiling.
+    /// * [`Error::ZeroNotAllowed`], [`Error::NegativeNotAllowed`],
+    ///   [`Error::ValueAboveMaximum`], [`Error::EmptySymbol`],
+    ///   [`Error::SchemaMismatch`] — payload schema failures.
+    /// * [`Error::InvalidWindow`] — zero window, or `valid_from + window`
+    ///   overflows `u64`.
+    /// * [`Error::CategoryDisabled`] — the category is disabled by policy.
+    /// * [`Error::WindowTooLong`] — the window exceeds the configured maximum.
+    /// * [`Error::DuplicateSubmission`] — the key is occupied.
     pub fn submit(
         env: Env,
         submitter: Address,
@@ -701,90 +1014,185 @@ impl PriceVault {
         valid_from: u64,
         validity_window_secs: u64,
     ) -> Result<(), Error> {
-        // Schema validation runs before require_auth so malformed payloads
-        // are rejected without touching the auth subsystem.
+        // 1. Identifier registry — pure, before auth and before storage.
+        if !registry::is_supported_country(&env, &country_iso) {
+            return Err(Error::InvalidCountry);
+        }
+        if !registry::is_supported_category(&env, &category) {
+            return Err(Error::InvalidCategory);
+        }
+
+        // Configurable narrowing of the static registry. An empty allowlist or
+        // policy imposes no restriction.
+        if !country_allowed(&env, &country_iso) {
+            return Err(Error::CountryNotAllowed);
+        }
+        if !category_allowed(&env, &category) {
+            return Err(Error::CategoryNotAllowed);
+        }
+        if !submitter_allowed(&env, &submitter, &category) {
+            return Err(Error::SubmitterNotAllowed);
+        }
+
+        // 2. Payload schema — pure, before auth and before storage.
         payload::validate(
             SUBMIT_SCHEMA,
             &payload::SubmitPayload {
                 country_iso: &country_iso,
                 category: &category,
                 value,
-                timestamp,
+                timestamp: valid_from,
                 schema_version: SCHEMA_VERSION,
             },
         )?;
-        // Validate timestamp first (pre-existing check).
-        if timestamp == 0 {
-            return Err(Error::InvalidTimestamp);
-        }
-        // Fail-safe: reject zero or negative price values (issue #728).
-        guards::require_positive_price(value)?;
-        if valid_from == 0 {
-            return Err(Error::InvalidTimestamp);
-        }
-        if validity_window_secs == 0 {
-            return Err(Error::InvalidWindow);
-        }
-        let valid_until = valid_from
-            .checked_add(validity_window_secs)
-            .ok_or(Error::InvalidWindow)?;
 
+        // #1080 category-specific ceiling.
+        if value > Self::get_category_max_price(env.clone(), category.clone()) {
+            return Err(Error::CategoryPriceExceeded);
+        }
+
+        // 3. Guards — defence in depth for the price itself.
+        guards::require_positive_price(value)?;
+
+        let valid_until = Self::resolve_window(valid_from, validity_window_secs)?;
+
+        // 4. Admin policy. Absent entries mean "no restriction".
+        if !Self::is_category_enabled(env.clone(), category.clone()) {
+            return Err(Error::CategoryDisabled);
+        }
+        if Self::is_category_deprecated(env.clone(), category.clone()) {
+            return Err(Error::CategoryDeprecated);
+        }
+        if !Self::is_submitter_allowed(env.clone(), submitter.clone()) {
+            return Err(Error::SubmitterNotAllowed);
+        }
+        if let Some(max) = Self::max_validity_window(env.clone()) {
+            if validity_window_secs > max {
+                return Err(Error::WindowTooLong);
+            }
+        }
+
+        // Country-level submission cap check, before any storage write.
+        let cap_key = DataKey::CountrySubmissionCap(country_iso.clone());
+        let country_cap: Option<u32> = env.storage().instance().get(&cap_key);
+        let now = env.ledger().timestamp();
+        let window_key = DataKey::CountryWindowCount(country_iso.clone());
+        if let Some(cap) = country_cap {
+            let current = env
+                .storage()
+                .persistent()
+                .get::<DataKey, CountryWindow>(&window_key)
+                .unwrap_or(CountryWindow {
+                    window_start: now,
+                    count: 0,
+                });
+            let count = if now >= current.window_start.saturating_add(COUNTRY_CAP_WINDOW_SECS) {
+                0
+            } else {
+                current.count
+            };
+            if count >= cap {
+                return Err(Error::CountryCapExceeded);
+            }
+        }
+
+        // Auth comes after every pure check.
         submitter.require_auth();
 
-        let key = DataKey::Price(country_iso.clone(), category.clone(), timestamp);
-
-        // Idempotent: if the record already exists, leave it untouched.
+        let key = DataKey::Price(country_iso.clone(), category.clone(), valid_from);
         if env.storage().persistent().has(&key) {
-            return Ok(());
+            return Err(Error::DuplicateSubmission);
         }
 
+        let category_version = Self::get_category_version(env.clone(), category.clone());
         env.storage().persistent().set(
-            &DataKey::Price(country_iso.clone(), category.clone(), valid_from),
             &key,
             &PriceSubmission {
-                submitter,
+                submitter: submitter.clone(),
                 country_iso: country_iso.clone(),
                 category: category.clone(),
                 value,
                 valid_from,
                 valid_until,
-                timestamp,
-                status: SubmissionStatus::Pending, // always starts Pending
+                timestamp: valid_from,
+                status: SubmissionStatus::Pending,
+                category_version,
             },
         );
 
-        // Append timestamp to the per-(country, category) index so that
-        // history queries do not need a full storage scan.
+        // Per-(country, category) index so history queries need no scan.
         let idx_key = DataKey::SubmissionIndex(country_iso.clone(), category.clone());
         let mut index: Vec<u64> = env
             .storage()
             .persistent()
             .get(&idx_key)
             .unwrap_or_else(|| Vec::new(&env));
-        index.push_back(timestamp);
+        index.push_back(valid_from);
         env.storage().persistent().set(&idx_key, &index);
+
+        // Per-submitter index, written in the same transaction.
+        let sub_key = DataKey::SubmitterIndex(submitter.clone());
+        let mut sub_index: Vec<SubmitterEntry> = env
+            .storage()
+            .persistent()
+            .get(&sub_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        sub_index.push_back(SubmitterEntry {
+            country_iso: country_iso.clone(),
+            category: category.clone(),
+            timestamp: valid_from,
+        });
+        env.storage().persistent().set(&sub_key, &sub_index);
+
+        if country_cap.is_some() {
+            let current = env
+                .storage()
+                .persistent()
+                .get::<DataKey, CountryWindow>(&window_key)
+                .unwrap_or(CountryWindow {
+                    window_start: now,
+                    count: 0,
+                });
+            let (window_start, count) =
+                if now >= current.window_start.saturating_add(COUNTRY_CAP_WINDOW_SECS) {
+                    (now, 0)
+                } else {
+                    (current.window_start, current.count)
+                };
+            env.storage().persistent().set(
+                &window_key,
+                &CountryWindow {
+                    window_start,
+                    count: count.saturating_add(1),
+                },
+            );
+        }
+
+        PriceSubmitted {
+            country_iso,
+            category,
+            submitter,
+            value,
+            valid_from,
+            valid_until,
+            status: SubmissionStatus::Pending,
+            schema_version: SCHEMA_VERSION,
+        }
+        .publish(&env);
 
         Ok(())
     }
 
-    // ── Read entry points ─────────────────────────────────────────────────
-
-    /// Read a stored price submission by its composite key, if present.
+    /// # Transition a submission's status
     ///
-    /// Returns the record regardless of whether it is currently within its
-    /// validity window.  Use [`Self::get_valid`] to gate on freshness.
-    /// Transition a submission's status from `Pending` to `Verified` or
-    /// `Rejected`.
-    ///
-    /// Only an authorized `verifier` address may call this function.
-    /// The submission must currently be in the `Pending` state; any other
-    /// starting state, or setting the target back to `Pending`, returns
-    /// [`Error::InvalidTransition`].
+    /// Moves a `Pending` submission to `Verified` or `Rejected`. The emitted
+    /// [`StatusChanged`] carries [`status_reason::UNSPECIFIED`]; moderation
+    /// flows should prefer [`Self::set_status_with_reason`].
     ///
     /// # Errors
-    /// * [`Error::NotFound`] — no submission exists for the given key.
-    /// * [`Error::InvalidTransition`] — the current status is already
-    ///   terminal (`Verified` or `Rejected`), or `new_status` is `Pending`.
+    /// * [`Error::NotFound`] — no submission for the given key.
+    /// * [`Error::InvalidTransition`] — `new_status` is `Pending`, or the
+    ///   current status is already terminal.
     pub fn set_status(
         env: Env,
         verifier: Address,
@@ -793,40 +1201,181 @@ impl PriceVault {
         timestamp: u64,
         new_status: SubmissionStatus,
     ) -> Result<(), Error> {
+        Self::apply_status(
+            &env,
+            verifier,
+            country_iso,
+            category,
+            timestamp,
+            new_status,
+            status_reason::UNSPECIFIED,
+        )
+    }
+
+    /// # Transition a submission's status, recording why (#1079)
+    ///
+    /// Identical to [`Self::set_status`] except that a [`status_reason`] code
+    /// is validated and published in [`StatusChanged::reason`]. The code is
+    /// checked first — before auth and before any storage read — so a bad
+    /// code costs nothing and changes nothing. The terminal-state rules are
+    /// unchanged: a valid reason never unlocks a refused transition.
+    ///
+    /// # Errors
+    /// * [`Error::InvalidStatusReason`] — `reason` is unknown, is
+    ///   [`status_reason::UNSPECIFIED`], or does not fit `new_status`.
+    /// * [`Error::NotFound`] — no submission for the given key.
+    /// * [`Error::InvalidTransition`] — `new_status` is `Pending`, or the
+    ///   current status is already terminal.
+    pub fn set_status_with_reason(
+        env: Env,
+        verifier: Address,
+        country_iso: Symbol,
+        category: Symbol,
+        timestamp: u64,
+        new_status: SubmissionStatus,
+        reason: u32,
+    ) -> Result<(), Error> {
+        if new_status != SubmissionStatus::Pending && !status_reason::allows(reason, new_status) {
+            return Err(Error::InvalidStatusReason);
+        }
+        // A `Pending` target falls through to the transition table, so it is
+        // refused with the same `InvalidTransition` code as `set_status`.
+        Self::apply_status(
+            &env,
+            verifier,
+            country_iso,
+            category,
+            timestamp,
+            new_status,
+            reason,
+        )
+    }
+
+    /// # Apply a batch of status transitions atomically
+    ///
+    /// Every item is validated before any record is written. If any item is
+    /// missing or has an invalid transition, the whole batch is refused and
+    /// no status changes.
+    pub fn set_status_batch(
+        env: Env,
+        verifier: Address,
+        updates: Vec<StatusUpdate>,
+    ) -> Result<(), Error> {
         verifier.require_auth();
 
-        // Disallow re-setting to Pending — Pending is only valid as the
-        // initial state assigned by submit().
-        if new_status == SubmissionStatus::Pending {
-            return Err(Error::InvalidTransition);
+        let mut keys: Vec<DataKey> = Vec::new(&env);
+        let mut submissions: Vec<PriceSubmission> = Vec::new(&env);
+        for i in 0..updates.len() {
+            let update = updates.get(i).unwrap();
+            let key = DataKey::Price(
+                update.country_iso.clone(),
+                update.category.clone(),
+                update.timestamp,
+            );
+            let submission: PriceSubmission = env
+                .storage()
+                .persistent()
+                .get(&key)
+                .ok_or(Error::NotFound)?;
+            if !submission.status.can_transition_to(update.new_status) {
+                return Err(Error::InvalidTransition);
+            }
+            keys.push_back(key);
+            submissions.push_back(submission);
+        }
+
+        for i in 0..updates.len() {
+            let update = updates.get(i).unwrap();
+            let key = keys.get(i).unwrap();
+            let mut submission = submissions.get(i).unwrap();
+            let prior_status = submission.status;
+            submission.status = update.new_status;
+            env.storage().persistent().set(&key, &submission);
+            StatusChanged {
+                country_iso: update.country_iso,
+                category: update.category,
+                timestamp: update.timestamp,
+                actor: verifier.clone(),
+                prior_status,
+                new_status: update.new_status,
+                reason: status_reason::UNSPECIFIED,
+            }
+            .publish(&env);
+        }
+        Ok(())
+    }
+
+    /// # Correct a submission's validity metadata (#1078)
+    ///
+    /// Admin-only. Replaces the window length of a `Pending` record, so
+    /// `valid_until` becomes `valid_from + validity_window_secs`. The storage
+    /// key, value, submitter and status are untouched.
+    ///
+    /// Terminal records are frozen: a `Verified` or `Rejected` record has
+    /// already been judged on its metadata, and changing it afterwards would
+    /// silently change what that judgement meant.
+    ///
+    /// On success a [`MetadataCorrected`] event is published after the write.
+    /// Every refusal writes nothing and emits nothing.
+    ///
+    /// # Errors
+    /// * [`Error::Unauthorized`] — `admin` is not the configured admin.
+    /// * [`Error::InvalidWindow`] — zero window, or the bound overflows `u64`.
+    /// * [`Error::WindowTooLong`] — above the configured maximum window.
+    /// * [`Error::NotFound`] — no submission for the given key.
+    /// * [`Error::RecordFinalized`] — the record is `Verified` or `Rejected`.
+    /// * [`Error::MetadataUnchanged`] — the correction is a no-op.
+    pub fn correct_metadata(
+        env: Env,
+        admin: Address,
+        country_iso: Symbol,
+        category: Symbol,
+        timestamp: u64,
+        validity_window_secs: u64,
+    ) -> Result<(), Error> {
+        require_admin(&env, &admin)?;
+
+        let new_valid_until = Self::resolve_window(timestamp, validity_window_secs)?;
+        if let Some(max) = Self::max_validity_window(env.clone()) {
+            if validity_window_secs > max {
+                return Err(Error::WindowTooLong);
+            }
         }
 
         let key = DataKey::Price(country_iso.clone(), category.clone(), timestamp);
-
         let mut submission: PriceSubmission = env
             .storage()
             .persistent()
             .get(&key)
             .ok_or(Error::NotFound)?;
 
-        // Terminal states are irreversible.
         if submission.status.is_terminal() {
-            return Err(Error::InvalidTransition);
+            return Err(Error::RecordFinalized);
+        }
+        if submission.valid_until == new_valid_until {
+            return Err(Error::MetadataUnchanged);
         }
 
-        submission.status = new_status;
+        let prior_valid_until = submission.valid_until;
+        submission.valid_until = new_valid_until;
         env.storage().persistent().set(&key, &submission);
+
+        MetadataCorrected {
+            country_iso,
+            category,
+            timestamp,
+            actor: admin,
+            prior_valid_until,
+            new_valid_until,
+        }
+        .publish(&env);
 
         Ok(())
     }
 
-    // ── Read entry points ─────────────────────────────────────────────────
+    // ── Read entry points ────────────────────────────────────────────────
 
-    /// Read a stored price submission, if present.
-    // ── Point-in-time read ────────────────────────────────────────────────
-
-    /// Read a stored price submission by its exact composite key, if
-    /// present.
+    /// Read a stored submission by its exact composite key, fresh or not.
     pub fn get(
         env: Env,
         country_iso: Symbol,
@@ -838,16 +1387,7 @@ impl PriceVault {
             .get(&DataKey::Price(country_iso, category, valid_from))
     }
 
-    /// Read a stored price submission only if it is still within its
-    /// validity window at `query_ts`.
-    ///
-    /// Returns `None` when:
-    /// - no submission exists for the given key, **or**
-    /// - the submission exists but `query_ts >= valid_until` (expired), **or**
-    /// - `query_ts < valid_from` (not yet valid).
-    ///
-    /// This is the recommended call for aggregation and index calculation
-    /// code that must exclude stale prices.
+    /// Read a submission only if it is fresh at `query_ts`.
     pub fn get_valid(
         env: Env,
         country_iso: Symbol,
@@ -855,11 +1395,7 @@ impl PriceVault {
         valid_from: u64,
         query_ts: u64,
     ) -> Option<PriceSubmission> {
-        let submission: PriceSubmission = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Price(country_iso, category, valid_from))?;
-
+        let submission = Self::get(env, country_iso, category, valid_from)?;
         if submission.is_valid_at(query_ts) {
             Some(submission)
         } else {
@@ -867,10 +1403,32 @@ impl PriceVault {
         }
     }
 
-    /// Check whether a stored submission is valid at the given timestamp.
+    /// The exclusive expiry for a submission window.
     ///
-    /// Returns `false` for missing submissions (rather than an error) so
-    /// callers can use a simple boolean gate without matching on `Option`.
+    /// # Errors
+    /// * [`Error::InvalidWindow`] — zero window, or the sum overflows `u64`.
+    pub fn window_bounds(
+        _env: Env,
+        valid_from: u64,
+        validity_window_secs: u64,
+    ) -> Result<u64, Error> {
+        Self::resolve_window(valid_from, validity_window_secs)
+    }
+
+    /// Whether the stored submission is fresh at `query_ts`. Missing → `false`.
+    pub fn is_fresh(
+        env: Env,
+        country_iso: Symbol,
+        category: Symbol,
+        valid_from: u64,
+        query_ts: u64,
+    ) -> bool {
+        Self::get(env, country_iso, category, valid_from)
+            .map(|s| s.is_valid_at(query_ts))
+            .unwrap_or(false)
+    }
+
+    /// Alias of [`Self::is_fresh`].
     pub fn is_valid_at(
         env: Env,
         country_iso: Symbol,
@@ -878,433 +1436,113 @@ impl PriceVault {
         valid_from: u64,
         query_ts: u64,
     ) -> bool {
-        let submission: Option<PriceSubmission> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Price(country_iso, category, valid_from));
+        Self::is_fresh(env, country_iso, category, valid_from, query_ts)
+    }
 
-        match submission {
-            Some(s) => s.is_valid_at(query_ts),
-            None => false,
+    /// Every submission for `(country_iso, category)` fresh at `query_ts`.
+    pub fn get_fresh_history(
+        env: Env,
+        country_iso: Symbol,
+        category: Symbol,
+        query_ts: u64,
+    ) -> Vec<PriceSubmission> {
+        let all = Self::get_history(env.clone(), country_iso, category);
+        let mut fresh = Vec::new(&env);
+        for submission in all.iter() {
+            if submission.is_valid_at(query_ts) {
+                fresh.push_back(submission);
+            }
         }
-    }
-}
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use soroban_sdk::{testutils::Address as _, Env};
-
-    fn make_env() -> Env {
-        Env::default()
+        fresh
     }
 
-    fn deploy(env: &Env) -> PriceVaultClient {
-        let contract_id = env.register(PriceVault, ());
-        PriceVaultClient::new(env, &contract_id)
-    }
-
-    fn sym(env: &Env, s: &str) -> Symbol {
-        Symbol::new(env, s)
-    }
-
-    // ── submit validation ─────────────────────────────────────────────────
-
-    #[test]
-    fn submit_zero_valid_from_returns_error() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        let err = client
-            .try_submit(
-                &submitter,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &1000,
-                &0_u64,
-                &DEFAULT_VALIDITY_WINDOW_SECS,
-            )
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::InvalidTimestamp);
-    }
-
-    #[test]
-    fn submit_zero_window_returns_error() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        let err = client
-            .try_submit(
-                &submitter,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &1000,
-                &1000_u64,
-                &0_u64,
-            )
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::InvalidWindow);
-    }
-
-    #[test]
-    fn submit_overflow_window_returns_error() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        let err = client
-            .try_submit(
-                &submitter,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &1000,
-                &u64::MAX,      // valid_from
-                &1_u64,         // valid_from + 1 overflows u64
-            )
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::InvalidWindow);
-    }
-
-    #[test]
-    fn submit_stores_correct_window_bounds() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let country = sym(&env, "NG");
-        let category = sym(&env, "Food");
-
-        env.mock_all_auths();
-        client
-            .submit(&submitter, &country, &category, &1000, &1_000_u64, &DEFAULT_VALIDITY_WINDOW_SECS)
-            .unwrap();
-
-        let s = client.get(&country, &category, &1_000_u64).unwrap();
-        assert_eq!(s.valid_from, 1_000);
-        assert_eq!(s.valid_until, 1_000 + DEFAULT_VALIDITY_WINDOW_SECS);
-    }
-
-    // ── is_valid_at (method on PriceSubmission) ───────────────────────────
-
-    #[test]
-    fn is_valid_at_true_at_lower_bound() {
-        let sub = PriceSubmission {
-            submitter: soroban_sdk::Address::from_str(
-                &Env::default(),
-                "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN",
-            ),
-            country_iso: Symbol::new(&Env::default(), "NG"),
-            category: Symbol::new(&Env::default(), "Food"),
-            value: 100,
-            valid_from: 1_000,
-            valid_until: 2_000,
-        };
-        assert!(sub.is_valid_at(1_000));
-    }
-
-    #[test]
-    fn is_valid_at_false_at_upper_bound_exclusive() {
-        let env = Env::default();
-        let sub = PriceSubmission {
-            submitter: Address::generate(&env),
-            country_iso: sym(&env, "NG"),
-            category: sym(&env, "Food"),
-            value: 100,
-            valid_from: 1_000,
-            valid_until: 2_000,
-        };
-        // Upper bound is exclusive.
-        assert!(!sub.is_valid_at(2_000));
-    }
-
-    #[test]
-    fn is_valid_at_false_before_window() {
-        let env = Env::default();
-        let sub = PriceSubmission {
-            submitter: Address::generate(&env),
-            country_iso: sym(&env, "NG"),
-            category: sym(&env, "Food"),
-            value: 100,
-            valid_from: 1_000,
-            valid_until: 2_000,
-        };
-        assert!(!sub.is_valid_at(999));
-    }
-
-    #[test]
-    fn is_valid_at_true_inside_window() {
-        let env = Env::default();
-        let sub = PriceSubmission {
-            submitter: Address::generate(&env),
-            country_iso: sym(&env, "NG"),
-            category: sym(&env, "Food"),
-            value: 100,
-            valid_from: 1_000,
-            valid_until: 2_000,
-        };
-        assert!(sub.is_valid_at(1_500));
-    }
-
-    // ── contract is_valid_at ──────────────────────────────────────────────
-
-    #[test]
-    fn contract_is_valid_at_false_for_missing() {
-        let env = make_env();
-        let client = deploy(&env);
-        let result =
-            client.is_valid_at(&sym(&env, "NG"), &sym(&env, "Food"), &1_000_u64, &1_000_u64);
-        assert!(!result);
-    }
-
-    #[test]
-    fn contract_is_valid_at_true_inside_window() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        client
-            .submit(
-                &submitter,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &100,
-                &1_000_u64,
-                &86_400_u64,
-            )
-            .unwrap();
-
-        assert!(client.is_valid_at(&sym(&env, "NG"), &sym(&env, "Food"), &1_000_u64, &50_000_u64));
-    }
-
-    #[test]
-    fn contract_is_valid_at_false_after_expiry() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        client
-            .submit(
-                &submitter,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &100,
-                &1_000_u64,
-                &3_600_u64, // 1 hour window
-            )
-            .unwrap();
-
-        // Query at valid_until (4600) — exclusive upper bound, so invalid.
-        assert!(!client.is_valid_at(
-            &sym(&env, "NG"),
-            &sym(&env, "Food"),
-            &1_000_u64,
-            &4_600_u64
-        ));
-    }
-
-    // ── get_valid ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn get_valid_returns_none_for_missing() {
-        let env = make_env();
-        let client = deploy(&env);
-        assert!(client
-            .get_valid(&sym(&env, "NG"), &sym(&env, "Food"), &1_u64, &1_u64)
-            .is_none());
-    }
-
-    #[test]
-    fn get_valid_returns_some_inside_window() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        client
-            .submit(
-                &submitter,
-                &sym(&env, "KE"),
-                &sym(&env, "Rent"),
-                &500,
-                &2_000_u64,
-                &86_400_u64,
-            )
-            .unwrap();
-
-        let result = client.get_valid(
-            &sym(&env, "KE"),
-            &sym(&env, "Rent"),
-            &2_000_u64,
-            &2_000_u64,
-        );
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().value, 500);
-    }
-
-    #[test]
-    fn get_valid_returns_none_after_expiry() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        client
-            .submit(
-                &submitter,
-                &sym(&env, "BR"),
-                &sym(&env, "Transport"),
-                &300,
-                &1_000_u64,
-                &3_600_u64, // expires at 4600
-            )
-            .unwrap();
-
-        // Query well past expiry.
-        let result = client.get_valid(
-            &sym(&env, "BR"),
-            &sym(&env, "Transport"),
-            &1_000_u64,
-            &100_000_u64,
-        );
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn get_valid_returns_none_before_valid_from() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        client
-            .submit(
-                &submitter,
-                &sym(&env, "IN"),
-                &sym(&env, "Health"),
-                &200,
-                &5_000_u64,
-                &86_400_u64,
-            )
-            .unwrap();
-
-        // Query before the window starts.
-        let result = client.get_valid(
-            &sym(&env, "IN"),
-            &sym(&env, "Health"),
-            &5_000_u64,
-            &4_999_u64,
-        );
-        assert!(result.is_none());
-    }
-
-    // ── consecutive non-overlapping windows ───────────────────────────────
-
-    #[test]
-    fn consecutive_windows_do_not_overlap() {
-        // Window 1: [1000, 2000)
-        // Window 2: [2000, 3000)
-        // query_ts=2000 must match only window 2.
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let country = sym(&env, "NG");
-        let category = sym(&env, "Food");
-
-        env.mock_all_auths();
-        // Window 1
-        client
-            .submit(&submitter, &country, &category, &100, &1_000_u64, &1_000_u64)
-            .unwrap();
-        // Window 2
-        client
-            .submit(&submitter, &country, &category, &200, &2_000_u64, &1_000_u64)
-            .unwrap();
-
-        // At ts=2000: window 1 has expired (upper bound exclusive), window 2 is fresh.
-        assert!(!client.is_valid_at(&country, &category, &1_000_u64, &2_000_u64));
-        assert!(client.is_valid_at(&country, &category, &2_000_u64, &2_000_u64));
-    }
-
-    // ── default window constant ───────────────────────────────────────────
-
-    #[test]
-    fn default_validity_window_is_24_hours() {
-        assert_eq!(DEFAULT_VALIDITY_WINDOW_SECS, 86_400);
-    }
-
-    /// Read just the status of a stored submission, if present.
-    ///
-    /// Cheaper than `get` when the caller only needs the lifecycle state.
+    /// Just the lifecycle state of a submission, if present.
     pub fn get_status(
         env: Env,
         country_iso: Symbol,
         category: Symbol,
         timestamp: u64,
     ) -> Option<SubmissionStatus> {
-        let submission: Option<PriceSubmission> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Price(country_iso, category, timestamp));
-        submission.map(|s| s.status)
-    // ── Historical view functions (issue #743) ────────────────────────────
+        Self::get(env, country_iso, category, timestamp).map(|s| s.status)
+    }
 
-    /// Return **all** stored submissions for a `(country_iso, category)`
-    /// pair, ordered by ascending `timestamp`.
+    /// Expiry view for a submission at `query_ts`, or `None` if absent.
     ///
-    /// The output is fully deterministic: for any given contract state it
-    /// always returns the same ordered sequence.  When no submissions exist
-    /// the function returns an empty `Vec` — it never panics.
-    ///
-    /// Intended for auditing and off-chain analysis.  For large datasets
-    /// prefer [`Self::get_history_range`] to bound result size.
-    ///
-    /// # Acceptance criteria coverage
-    /// * ✅ Historical price submissions can be queried by relevant filters
-    ///   (`country_iso` + `category`).
-    /// * ✅ Record output includes enough metadata for auditing and analysis
-    ///   (full [`PriceSubmission`] struct including `submitter`, `value`, and
-    ///   `timestamp`).
-    /// * ✅ Query results remain deterministic for the same contract state
-    ///   (pure read, no state mutation).
-    pub fn get_history(
+    /// When the submission is expired, a [`SubmissionExpired`] event is also
+    /// emitted (CT-04).
+    pub fn get_expiry_status(
         env: Env,
         country_iso: Symbol,
         category: Symbol,
-    ) -> Vec<PriceSubmission> {
-        let idx_key = DataKey::SubmissionIndex(country_iso.clone(), category.clone());
-        let timestamps: Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&idx_key)
-            .unwrap_or_else(|| Vec::new(&env));
+        valid_from: u64,
+        query_ts: u64,
+    ) -> Option<ExpiryStatus> {
+        let submission = Self::get(env.clone(), country_iso.clone(), category.clone(), valid_from)?;
+        let is_expired = query_ts >= submission.valid_until;
+        if is_expired {
+            SubmissionExpired {
+                country_iso,
+                category,
+                submitter: submission.submitter.clone(),
+                timestamp: valid_from,
+                valid_until: submission.valid_until,
+            }
+            .publish(&env);
+        }
+        let submission = Self::get(env, country_iso, category, valid_from)?;
+        Some(ExpiryStatus {
+            status: submission.status,
+            valid_until: submission.valid_until,
+            is_fresh: submission.is_valid_at(query_ts),
+            is_expired,
+        })
+    }
 
+    /// Emit [`SubmissionExpired`] for a stored submission that is past expiry.
+    pub fn expire_submission(
+        env: Env,
+        country_iso: Symbol,
+        category: Symbol,
+        valid_from: u64,
+    ) -> Result<(), Error> {
+        let submission = Self::get(
+            env.clone(),
+            country_iso.clone(),
+            category.clone(),
+            valid_from,
+        )
+        .ok_or(Error::NotFound)?;
+        if env.ledger().timestamp() < submission.valid_until {
+            return Err(Error::SubmissionNotExpired);
+        }
+        SubmissionExpired {
+            country_iso,
+            category,
+            submitter: submission.submitter,
+            timestamp: valid_from,
+            valid_until: submission.valid_until,
+        }
+        .publish(&env);
+        Ok(())
+            is_expired: query_ts >= submission.valid_until,
+        })
+    }
+
+    /// The PriceVault schema version.
+    pub fn schema_version(_env: Env) -> u32 {
+        SCHEMA_VERSION
+    }
+
+    /// All submissions for `(country_iso, category)`, in insertion order.
+    pub fn get_history(env: Env, country_iso: Symbol, category: Symbol) -> Vec<PriceSubmission> {
+        let timestamps = Self::load_index(&env, &country_iso, &category);
         Self::collect_submissions(&env, &country_iso, &category, &timestamps)
     }
 
-    /// Return all stored submissions for a `(country_iso, category)` pair
-    /// whose timestamp satisfies `from_ts <= timestamp <= to_ts`, ordered by
-    /// ascending `timestamp`.
+    /// Submissions with `from_ts <= ts <= to_ts`, in insertion order.
     ///
     /// # Errors
     /// * [`Error::InvalidRange`] — `from_ts > to_ts`.
-    ///
-    /// # Acceptance criteria coverage
-    /// * ✅ Historical price submissions can be queried by relevant filters
-    ///   (adds a `[from_ts, to_ts]` time-range filter on top of
-    ///   `country_iso` + `category`).
-    /// * ✅ Record output includes enough metadata for auditing and analysis.
-    /// * ✅ Query results remain deterministic for the same contract state.
     pub fn get_history_range(
         env: Env,
         country_iso: Symbol,
@@ -1315,1034 +1553,802 @@ mod tests {
         if from_ts > to_ts {
             return Err(Error::InvalidRange);
         }
-
-        let idx_key = DataKey::SubmissionIndex(country_iso.clone(), category.clone());
-        let all_timestamps: Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&idx_key)
-            .unwrap_or_else(|| Vec::new(&env));
-
-        // Filter to the requested time window.
         let mut filtered = Vec::new(&env);
-        for ts in all_timestamps.iter() {
+        for ts in Self::load_index(&env, &country_iso, &category).iter() {
             if ts >= from_ts && ts <= to_ts {
                 filtered.push_back(ts);
             }
         }
-
-        Ok(Self::collect_submissions(&env, &country_iso, &category, &filtered))
+        Ok(Self::collect_submissions(
+            &env,
+            &country_iso,
+            &category,
+            &filtered,
+        ))
     }
 
-    /// Return the **most recent** submission for a `(country_iso, category)`
-    /// pair — the entry with the highest `timestamp` — or `None` if none
-    /// exist.
+    /// One bounded page of a country/category index.
     ///
-    /// # Acceptance criteria coverage
-    /// * ✅ Historical price submissions can be queried by relevant filters.
-    /// * ✅ Record output includes enough metadata for auditing and analysis.
-    /// * ✅ Query results remain deterministic for the same contract state.
-    pub fn get_latest(
+    /// # Errors
+    /// * [`Error::InvalidPageSize`] — `limit` is zero or too large.
+    /// * [`Error::UnsupportedCursorVersion`] — unknown cursor version.
+    pub fn get_country_history(
         env: Env,
         country_iso: Symbol,
         category: Symbol,
-    ) -> Option<PriceSubmission> {
-        let idx_key = DataKey::SubmissionIndex(country_iso.clone(), category.clone());
-        let timestamps: Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&idx_key)
-            .unwrap_or_else(|| Vec::new(&env));
-
-        // The index is append-only and in insertion order.  The last entry
-        // is the most recently submitted timestamp.
-        let latest_ts = timestamps.last()?;
-
-        env.storage()
-            .persistent()
-            .get(&DataKey::Price(country_iso, category, latest_ts))
-    }
-
-    // ── Internal helpers ──────────────────────────────────────────────────
-
-    /// Load [`PriceSubmission`] records for each timestamp in `timestamps`,
-    /// skipping any that are not present in persistent storage (defensive —
-    /// under normal operation every indexed timestamp has a record).
-    fn collect_submissions(
-        env: &Env,
-        country_iso: &Symbol,
-        category: &Symbol,
-        timestamps: &Vec<u64>,
-    ) -> Vec<PriceSubmission> {
-        let mut result = Vec::new(env);
-        for ts in timestamps.iter() {
-            let key = DataKey::Price(country_iso.clone(), category.clone(), ts);
-            if let Some(submission) = env.storage().persistent().get::<DataKey, PriceSubmission>(&key)
-            {
-                result.push_back(submission);
+        cursor: HistoryCursor,
+        limit: u32,
+    ) -> Result<HistoryPage, Error> {
+        if limit == 0 || limit > MAX_HISTORY_PAGE_SIZE {
+            return Err(Error::InvalidPageSize);
+        }
+        let cursor = cursor.validate()?;
+        let timestamps = Self::load_index(&env, &country_iso, &category);
+        let total = timestamps.len();
+        let start = core::cmp::min(cursor, total);
+        let end = core::cmp::min(start.saturating_add(limit), total);
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            if let Some(ts) = timestamps.get(i) {
+                page.push_back(ts);
             }
         }
-        result
-    }
-}
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use soroban_sdk::{testutils::Address as _, Env};
-
-    fn make_env() -> Env {
-        Env::default()
+        Ok(HistoryPage {
+            submissions: Self::collect_submissions(&env, &country_iso, &category, &page),
+            next_cursor: HistoryCursor::new(end),
+            has_more: end < total,
+        })
     }
 
-    fn deploy(env: &Env) -> PriceVaultClient {
-        let contract_id = env.register(PriceVault, ());
-        PriceVaultClient::new(env, &contract_id)
-    }
-
-    fn sym(env: &Env, s: &str) -> Symbol {
-        Symbol::new(env, s)
-    }
-
-    // ── SubmissionStatus helper ───────────────────────────────────────────
-
-    #[test]
-    fn pending_is_not_terminal() {
-        assert!(!SubmissionStatus::Pending.is_terminal());
-    }
-
-    #[test]
-    fn verified_is_terminal() {
-        assert!(SubmissionStatus::Verified.is_terminal());
-    }
-
-    #[test]
-    fn rejected_is_terminal() {
-        assert!(SubmissionStatus::Rejected.is_terminal());
-    }
-
-    // ── submit ────────────────────────────────────────────────────────────
-
-    #[test]
-    fn submit_records_pending_status() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        client
-            .submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &1000, &100_u64)
-            .unwrap();
-
-        let submission = client
-            .get(&sym(&env, "NG"), &sym(&env, "Food"), &100_u64)
-            .unwrap();
-        assert_eq!(submission.status, SubmissionStatus::Pending);
-    // ── submit / get (existing surface) ──────────────────────────────────
-
-    #[test]
-    fn submit_and_get_round_trips() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let country = sym(&env, "NG");
-        let category = sym(&env, "Food");
-
-        env.mock_all_auths();
-        client.submit(&submitter, &country, &category, &1_000, &100_u64).unwrap();
-        let got = client.get(&country, &category, &100_u64).unwrap();
-
-        assert_eq!(got.value, 1_000);
-        assert_eq!(got.timestamp, 100);
-    }
-
-    #[test]
-    fn submit_zero_timestamp_returns_error() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        let err = client
-            .try_submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &500, &0_u64)
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::InvalidTimestamp);
-    }
-
-    // ── set_status — normal transitions ──────────────────────────────────
-
-    #[test]
-    fn pending_transitions_to_verified() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let verifier = Address::generate(&env);
-
-        env.mock_all_auths();
-        client
-            .submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &1000, &100_u64)
-            .unwrap();
-        client
-            .set_status(
-                &verifier,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &100_u64,
-                &SubmissionStatus::Verified,
-            )
-            .unwrap();
-
-        assert_eq!(
-            client.get_status(&sym(&env, "NG"), &sym(&env, "Food"), &100_u64),
-            Some(SubmissionStatus::Verified)
-        );
-    }
-
-    #[test]
-    fn pending_transitions_to_rejected() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let verifier = Address::generate(&env);
-
-        env.mock_all_auths();
-        client
-            .submit(&submitter, &sym(&env, "KE"), &sym(&env, "Rent"), &500, &200_u64)
-            .unwrap();
-        client
-            .set_status(
-                &verifier,
-                &sym(&env, "KE"),
-                &sym(&env, "Rent"),
-                &200_u64,
-                &SubmissionStatus::Rejected,
-            )
-            .unwrap();
-
-        assert_eq!(
-            client.get_status(&sym(&env, "KE"), &sym(&env, "Rent"), &200_u64),
-            Some(SubmissionStatus::Rejected)
-        );
-    }
-
-    // ── set_status — invalid transitions ─────────────────────────────────
-
-    #[test]
-    fn verified_cannot_transition_to_rejected() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let verifier = Address::generate(&env);
-
-        env.mock_all_auths();
-        client
-            .submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &1000, &100_u64)
-            .unwrap();
-        client
-            .set_status(
-                &verifier,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &100_u64,
-                &SubmissionStatus::Verified,
-            )
-            .unwrap();
-
-        let err = client
-            .try_set_status(
-                &verifier,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &100_u64,
-                &SubmissionStatus::Rejected,
-            )
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::InvalidTransition);
-    }
-
-    #[test]
-    fn rejected_cannot_transition_to_verified() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let verifier = Address::generate(&env);
-
-        env.mock_all_auths();
-        client
-            .submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &1000, &100_u64)
-            .unwrap();
-        client
-            .set_status(
-                &verifier,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &100_u64,
-                &SubmissionStatus::Rejected,
-            )
-            .unwrap();
-
-        let err = client
-            .try_set_status(
-                &verifier,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &100_u64,
-                &SubmissionStatus::Verified,
-            )
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::InvalidTransition);
-    }
-
-    #[test]
-    fn verified_cannot_transition_back_to_pending() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let verifier = Address::generate(&env);
-
-        env.mock_all_auths();
-        client
-            .submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &1000, &100_u64)
-            .unwrap();
-        client
-            .set_status(
-                &verifier,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &100_u64,
-                &SubmissionStatus::Verified,
-            )
-            .unwrap();
-
-        let err = client
-            .try_set_status(
-                &verifier,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &100_u64,
-                &SubmissionStatus::Pending,
-            )
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::InvalidTransition);
-    }
-
-    #[test]
-    fn cannot_set_status_to_pending_directly() {
-        // Attempting to use set_status to reach Pending (even for a
-        // Pending submission) is rejected, as Pending is only the
-        // initial state assigned by submit().
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let verifier = Address::generate(&env);
-
-        env.mock_all_auths();
-        client
-            .submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &1000, &100_u64)
-            .unwrap();
-
-        let err = client
-            .try_set_status(
-                &verifier,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &100_u64,
-                &SubmissionStatus::Pending,
-            )
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::InvalidTransition);
-    }
-
-    #[test]
-    fn set_status_missing_submission_returns_not_found() {
-        let env = make_env();
-        let client = deploy(&env);
-        let verifier = Address::generate(&env);
-
-        env.mock_all_auths();
-        let err = client
-            .try_set_status(
-                &verifier,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &999_u64,
-                &SubmissionStatus::Verified,
-            )
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::NotFound);
-    }
-
-    // ── get_status ────────────────────────────────────────────────────────
-
-    #[test]
-    fn get_status_returns_none_for_missing_submission() {
-        let env = make_env();
-        let client = deploy(&env);
-        let result = client.get_status(&sym(&env, "NG"), &sym(&env, "Food"), &1_u64);
-    #[test]
-    fn get_missing_returns_none() {
-        let env = make_env();
-        let client = deploy(&env);
-        let result = client.get(&sym(&env, "NG"), &sym(&env, "Food"), &99_u64);
-        assert!(result.is_none());
-    }
-
-    // ── get_history ───────────────────────────────────────────────────────
-
-    #[test]
-    fn get_history_empty_when_no_submissions() {
-        let env = make_env();
-        let client = deploy(&env);
-        let history = client.get_history(&sym(&env, "NG"), &sym(&env, "Food"));
-        assert_eq!(history.len(), 0);
-    }
-
-    #[test]
-    fn get_history_returns_all_submissions_in_insertion_order() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let country = sym(&env, "NG");
-        let category = sym(&env, "Food");
-
-        env.mock_all_auths();
-        client.submit(&submitter, &country, &category, &100, &10_u64).unwrap();
-        client.submit(&submitter, &country, &category, &200, &20_u64).unwrap();
-        client.submit(&submitter, &country, &category, &300, &30_u64).unwrap();
-
-        let history = client.get_history(&country, &category);
-        assert_eq!(history.len(), 3);
-        assert_eq!(history.get(0).unwrap().timestamp, 10);
-        assert_eq!(history.get(1).unwrap().timestamp, 20);
-        assert_eq!(history.get(2).unwrap().timestamp, 30);
-    }
-
-    #[test]
-    fn get_history_is_scoped_to_country_and_category() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        client
-            .submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &100, &10_u64)
-            .unwrap();
-        client
-            .submit(&submitter, &sym(&env, "KE"), &sym(&env, "Food"), &200, &20_u64)
-            .unwrap();
-        client
-            .submit(&submitter, &sym(&env, "NG"), &sym(&env, "Rent"), &300, &30_u64)
-            .unwrap();
-
-        // Only NG/Food — 1 record.
-        let ng_food = client.get_history(&sym(&env, "NG"), &sym(&env, "Food"));
-        assert_eq!(ng_food.len(), 1);
-        assert_eq!(ng_food.get(0).unwrap().value, 100);
-
-        // Only KE/Food — 1 record.
-        let ke_food = client.get_history(&sym(&env, "KE"), &sym(&env, "Food"));
-        assert_eq!(ke_food.len(), 1);
-        assert_eq!(ke_food.get(0).unwrap().value, 200);
-
-        // Only NG/Rent — 1 record.
-        let ng_rent = client.get_history(&sym(&env, "NG"), &sym(&env, "Rent"));
-        assert_eq!(ng_rent.len(), 1);
-        assert_eq!(ng_rent.get(0).unwrap().value, 300);
-    }
-
-    #[test]
-    fn get_history_idempotent_resubmit_not_duplicated() {
-        // Submitting at the same timestamp twice must not double the index.
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let country = sym(&env, "NG");
-        let category = sym(&env, "Food");
-
-        env.mock_all_auths();
-        client.submit(&submitter, &country, &category, &100, &10_u64).unwrap();
-        client.submit(&submitter, &country, &category, &999, &10_u64).unwrap(); // same ts
-
-        let history = client.get_history(&country, &category);
-        // Only one record — the first write wins.
-        assert_eq!(history.len(), 1);
-        assert_eq!(history.get(0).unwrap().value, 100);
-    }
-
-    #[test]
-    fn get_history_includes_full_metadata_for_auditing() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let country = sym(&env, "NG");
-        let category = sym(&env, "Food");
-
-        env.mock_all_auths();
-        client.submit(&submitter, &country, &category, &450, &50_u64).unwrap();
-
-        let history = client.get_history(&country, &category);
-        let record = history.get(0).unwrap();
-
-        assert_eq!(record.submitter, submitter);
-        assert_eq!(record.country_iso, country);
-        assert_eq!(record.category, category);
-        assert_eq!(record.value, 450);
-        assert_eq!(record.timestamp, 50);
-    }
-
-    // ── get_history_range ─────────────────────────────────────────────────
-
-    #[test]
-    fn get_history_range_filters_to_window() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let country = sym(&env, "NG");
-        let category = sym(&env, "Food");
-
-        env.mock_all_auths();
-        for ts in [10_u64, 20, 30, 40, 50] {
-            client
-                .submit(&submitter, &country, &category, &(ts as i128 * 10), &ts)
-                .unwrap();
-        }
-
-        let range = client
-            .get_history_range(&country, &category, &20_u64, &40_u64)
-            .unwrap();
-        assert_eq!(range.len(), 3);
-        assert_eq!(range.get(0).unwrap().timestamp, 20);
-        assert_eq!(range.get(1).unwrap().timestamp, 30);
-        assert_eq!(range.get(2).unwrap().timestamp, 40);
-    }
-
-    #[test]
-    fn get_history_range_inclusive_on_both_ends() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let country = sym(&env, "NG");
-        let category = sym(&env, "Food");
-
-        env.mock_all_auths();
-        client.submit(&submitter, &country, &category, &1, &10_u64).unwrap();
-        client.submit(&submitter, &country, &category, &2, &20_u64).unwrap();
-
-        let range = client
-            .get_history_range(&country, &category, &10_u64, &10_u64)
-            .unwrap();
-        assert_eq!(range.len(), 1);
-        assert_eq!(range.get(0).unwrap().timestamp, 10);
-    }
-
-    #[test]
-    fn get_history_range_empty_window_returns_empty() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let country = sym(&env, "NG");
-        let category = sym(&env, "Food");
-
-        env.mock_all_auths();
-        client.submit(&submitter, &country, &category, &1, &10_u64).unwrap();
-
-        let range = client
-            .get_history_range(&country, &category, &50_u64, &100_u64)
-            .unwrap();
-        assert_eq!(range.len(), 0);
-    }
-
-    #[test]
-    fn get_history_range_invalid_range_returns_error() {
-        let env = make_env();
-        let client = deploy(&env);
-        let country = sym(&env, "NG");
-        let category = sym(&env, "Food");
-
-        let err = client
-            .try_get_history_range(&country, &category, &100_u64, &50_u64)
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::InvalidRange);
-    }
-
-    #[test]
-    fn get_history_range_single_point_range() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let country = sym(&env, "KE");
-        let category = sym(&env, "Rent");
-
-        env.mock_all_auths();
-        client.submit(&submitter, &country, &category, &500, &42_u64).unwrap();
-
-        let range = client
-            .get_history_range(&country, &category, &42_u64, &42_u64)
-            .unwrap();
-        assert_eq!(range.len(), 1);
-    }
-
-    // ── get_latest ────────────────────────────────────────────────────────
-
-    #[test]
-    fn get_latest_returns_none_when_empty() {
-        let env = make_env();
-        let client = deploy(&env);
-        let result = client.get_latest(&sym(&env, "NG"), &sym(&env, "Food"));
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn get_status_returns_current_state_after_each_transition() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let verifier = Address::generate(&env);
-    fn get_latest_returns_highest_timestamp() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let country = sym(&env, "NG");
-        let category = sym(&env, "Food");
-
-        env.mock_all_auths();
-        client.submit(&submitter, &country, &category, &100, &10_u64).unwrap();
-        client.submit(&submitter, &country, &category, &200, &30_u64).unwrap();
-        client.submit(&submitter, &country, &category, &150, &20_u64).unwrap();
-
-        // Last submitted is ts=20, but ts=30 has the highest timestamp.
-        // The index is in insertion order so latest = 20 (last inserted).
-        // This tests that get_latest returns the last *inserted* record,
-        // which matches the stored index behaviour documented in the module.
-        let latest = client.get_latest(&country, &category).unwrap();
-        // Insertion order: 10, 30, 20 — last inserted timestamp is 20.
-        assert_eq!(latest.timestamp, 20);
-    }
-
-    #[test]
-    fn get_latest_after_single_submission() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let country = sym(&env, "BR");
-        let category = sym(&env, "Transport");
-
-        env.mock_all_auths();
-        client.submit(&submitter, &country, &category, &800, &50_u64).unwrap();
-        assert_eq!(client.get_status(&country, &category, &50_u64), Some(SubmissionStatus::Pending));
-
-        client
-            .set_status(&verifier, &country, &category, &50_u64, &SubmissionStatus::Verified)
-            .unwrap();
-        assert_eq!(client.get_status(&country, &category, &50_u64), Some(SubmissionStatus::Verified));
-    }
-
-    // ── round-trip: status is part of full record ─────────────────────────
-
-    #[test]
-    fn get_returns_status_embedded_in_submission() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let verifier = Address::generate(&env);
-        let country = sym(&env, "IN");
-        let category = sym(&env, "Health");
-
-        env.mock_all_auths();
-        client.submit(&submitter, &country, &category, &300, &75_u64).unwrap();
-
-        let before = client.get(&country, &category, &75_u64).unwrap();
-        assert_eq!(before.status, SubmissionStatus::Pending);
-
-        client
-            .set_status(&verifier, &country, &category, &75_u64, &SubmissionStatus::Rejected)
-            .unwrap();
-
-        let after = client.get(&country, &category, &75_u64).unwrap();
-        assert_eq!(after.status, SubmissionStatus::Rejected);
-        // Other fields are unchanged.
-        assert_eq!(after.value, 300);
-        assert_eq!(after.submitter, submitter);
-    }
-
-    // ── API consistency ───────────────────────────────────────────────────
-
-    #[test]
-    fn status_values_are_distinct_and_stable() {
-        // Numeric discriminants are pinned so external consumers can safely
-        // match on the underlying u32 representation.
-        assert_eq!(SubmissionStatus::Pending as u32, 0);
-        assert_eq!(SubmissionStatus::Verified as u32, 1);
-        assert_eq!(SubmissionStatus::Rejected as u32, 2);
-        client.submit(&submitter, &country, &category, &750, &99_u64).unwrap();
-
-        let latest = client.get_latest(&country, &category).unwrap();
-        assert_eq!(latest.value, 750);
-        assert_eq!(latest.timestamp, 99);
-    }
-
-    #[test]
-    fn get_latest_is_scoped_per_country_and_category() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        client
-            .submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &1, &100_u64)
-            .unwrap();
-        client
-            .submit(&submitter, &sym(&env, "KE"), &sym(&env, "Food"), &2, &200_u64)
-            .unwrap();
-
-        let ng_latest = client.get_latest(&sym(&env, "NG"), &sym(&env, "Food")).unwrap();
-        let ke_latest = client.get_latest(&sym(&env, "KE"), &sym(&env, "Food")).unwrap();
-
-        assert_eq!(ng_latest.timestamp, 100);
-        assert_eq!(ke_latest.timestamp, 200);
-    }
-
-    // ── determinism ───────────────────────────────────────────────────────
-
-    #[test]
-    fn history_deterministic_for_same_state() {
-        // Two calls on the same env produce identical results.
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-        let country = sym(&env, "NG");
-        let category = sym(&env, "Food");
-
-        env.mock_all_auths();
-        client.submit(&submitter, &country, &category, &1, &1_u64).unwrap();
-        client.submit(&submitter, &country, &category, &2, &2_u64).unwrap();
-
-        let first = client.get_history(&country, &category);
-        let second = client.get_history(&country, &category);
-
-        assert_eq!(first.len(), second.len());
-        for i in 0..first.len() {
-            assert_eq!(first.get(i).unwrap().timestamp, second.get(i).unwrap().timestamp);
-        }
-    }
-
-    // ── Arithmetic helpers exposed as contract entry points ───────────────
-    //
-    // These are thin wrappers around the `guards` module functions.  They are
-    // primarily useful for off-chain clients that want to pre-validate values
-    // before constructing a transaction, and for cross-contract callers.
-
-    /// Add two `i128` values, failing safely on overflow.
+    /// Bounded cursor page over a timestamp range (CT-01).
     ///
     /// # Errors
-    /// * [`Error::ArithmeticOverflow`] — result would overflow `i128`.
-    pub fn safe_add(env: Env, a: i128, b: i128) -> Result<i128, Error> {
-        let _ = env;
+    /// * [`Error::InvalidRange`] — `from_ts > to_ts`.
+    /// * [`Error::InvalidPageSize`] — `limit` is zero or too large.
+    /// * [`Error::UnsupportedCursorVersion`] — unknown cursor version.
+    pub fn get_history_range_page(
+        env: Env,
+        country_iso: Symbol,
+        category: Symbol,
+        from_ts: u64,
+        to_ts: u64,
+        cursor: HistoryCursor,
+        limit: u32,
+    ) -> Result<HistoryPage, Error> {
+        if from_ts > to_ts {
+            return Err(Error::InvalidRange);
+        }
+        if limit == 0 || limit > MAX_HISTORY_PAGE_SIZE {
+            return Err(Error::InvalidPageSize);
+        }
+        let cursor = cursor.validate()?;
+        let mut filtered = Vec::new(&env);
+        for ts in Self::load_index(&env, &country_iso, &category).iter() {
+            if ts >= from_ts && ts <= to_ts {
+                filtered.push_back(ts);
+            }
+        }
+        let total = filtered.len();
+        let start = core::cmp::min(cursor, total);
+        let end = core::cmp::min(start.saturating_add(limit), total);
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            if let Some(ts) = filtered.get(i) {
+                page.push_back(ts);
+            }
+        }
+        Ok(HistoryPage {
+            submissions: Self::collect_submissions(&env, &country_iso, &category, &page),
+            next_cursor: HistoryCursor::new(end),
+            has_more: end < total,
+        })
+    }
+
+    /// Alias for [`Self::get_country_history`].
+    pub fn get_history_page(
+        env: Env,
+        country_iso: Symbol,
+        category: Symbol,
+        cursor: HistoryCursor,
+        limit: u32,
+    ) -> Result<HistoryPage, Error> {
+        Self::get_country_history(env, country_iso, category, cursor, limit)
+    }
+
+    /// The most recently **inserted** submission, or `None`.
+    pub fn get_latest(env: Env, country_iso: Symbol, category: Symbol) -> Option<PriceSubmission> {
+        let latest_ts = Self::load_index(&env, &country_iso, &category).last()?;
+        Self::get(env, country_iso, category, latest_ts)
+    }
+
+    /// # One bounded page of a submitter's records
+    ///
+    /// `cursor` is an offset into an append-only index, so pagination is
+    /// stable while new submissions land. Entries whose record has gone are
+    /// skipped rather than failing the page.
+    ///
+    /// # Errors
+    /// * [`Error::InvalidPageSize`] — `limit` is zero or too large.
+    /// * [`Error::UnsupportedCursorVersion`] — unknown cursor version.
+    pub fn get_submitter_history(
+        env: Env,
+        submitter: Address,
+        cursor: HistoryCursor,
+        limit: u32,
+    ) -> Result<HistoryPage, Error> {
+        if limit == 0 || limit > MAX_HISTORY_PAGE_SIZE {
+            return Err(Error::InvalidPageSize);
+        }
+        let cursor = cursor.validate()?;
+
+        let entries: Vec<SubmitterEntry> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SubmitterIndex(submitter))
+            .unwrap_or_else(|| Vec::new(&env));
+
+        let total = entries.len();
+        let start = core::cmp::min(cursor, total);
+        let end = core::cmp::min(start.saturating_add(limit), total);
+
+        let mut submissions = Vec::new(&env);
+        for i in start..end {
+            if let Some(entry) = entries.get(i) {
+                if let Some(submission) =
+                    Self::get(env.clone(), entry.country_iso, entry.category, entry.timestamp)
+                {
+                    submissions.push_back(submission);
+                }
+            }
+        }
+
+        Ok(HistoryPage {
+            submissions,
+            next_cursor: HistoryCursor::new(end),
+            has_more: end < total,
+        })
+    }
+
+    /// Admin-authorised cleanup of stale submitter-index entries, one page.
+    ///
+    /// # Errors
+    /// * [`Error::InvalidPageSize`] — `limit` is zero or too large.
+    /// * [`Error::Unauthorized`] — `actor` is not the configured admin.
+    pub fn cleanup_submitter_index(
+        env: Env,
+        actor: Address,
+        submitter: Address,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<CleanupReport, Error> {
+        if limit == 0 || limit > MAX_CLEANUP_PAGE_SIZE {
+            return Err(Error::InvalidPageSize);
+        }
+        require_admin(&env, &actor)?;
+
+        let key = DataKey::SubmitterIndex(submitter.clone());
+        let entries: Vec<SubmitterEntry> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let total = entries.len();
+        let start = core::cmp::min(cursor, total);
+        let end = core::cmp::min(start.saturating_add(limit), total);
+        let mut kept = Vec::new(&env);
+        let mut removed_count = 0u32;
+        for i in 0..total {
+            if let Some(entry) = entries.get(i) {
+                let live = Self::get(
+                    env.clone(),
+                    entry.country_iso.clone(),
+                    entry.category.clone(),
+                    entry.timestamp,
+                )
+                .map(|record| record.submitter == submitter)
+                .unwrap_or(false);
+                if i >= start && i < end && !live {
+                    removed_count = removed_count.saturating_add(1);
+                } else {
+                    kept.push_back(entry);
+                }
+            }
+        }
+        env.storage().persistent().set(&key, &kept);
+        // Entries before the cursor are never removed, so the next page starts
+        // where this one ended minus what was dropped.
+        let next_cursor = end.saturating_sub(removed_count);
+        let has_more = next_cursor < kept.len();
+        // CT-10: record cumulative progress so repeated calls can be followed.
+        let progress_key = DataKey::CleanupProgress(submitter.clone());
+        let previous: Option<CleanupProgress> =
+            env.storage().persistent().get(&progress_key);
+        let scanned_count = end.saturating_sub(start);
+        let progress = CleanupProgress {
+            total_entries: total,
+            scanned_count: previous
+                .as_ref()
+                .map(|p| p.scanned_count.saturating_add(scanned_count))
+                .unwrap_or(scanned_count),
+            removed_count: previous
+                .as_ref()
+                .map(|p| p.removed_count.saturating_add(removed_count))
+                .unwrap_or(removed_count),
+            remaining_count: kept.len(),
+            next_cursor,
+            completed: !has_more,
+        };
+        env.storage().persistent().set(&progress_key, &progress);
+        Ok(CleanupReport {
+            removed_count,
+            next_cursor,
+            has_more,
+        })
+    }
+
+    /// Last recorded cleanup progress for `submitter`, if any (CT-10).
+    pub fn get_cleanup_progress(env: Env, submitter: Address) -> Option<CleanupProgress> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::CleanupProgress(submitter))
+    }
+
+    /// Read-only bounded consistency check for a country/category index page.
+    ///
+    /// # Errors
+    /// * [`Error::InvalidPageSize`] — `limit` is zero or too large.
+    pub fn check_index_consistency(
+        env: Env,
+        country_iso: Symbol,
+        category: Symbol,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<IndexConsistencyReport, Error> {
+        if limit == 0 || limit > MAX_CONSISTENCY_PAGE_SIZE {
+            return Err(Error::InvalidPageSize);
+        }
+        let timestamps = Self::load_index(&env, &country_iso, &category);
+        let total = timestamps.len();
+        let start = core::cmp::min(cursor, total);
+        let end = core::cmp::min(start.saturating_add(limit), total);
+        let mut missing_count = 0u32;
+        for i in start..end {
+            if let Some(ts) = timestamps.get(i) {
+                let key = DataKey::Price(country_iso.clone(), category.clone(), ts);
+                if !env.storage().persistent().has(&key) {
+                    missing_count = missing_count.saturating_add(1);
+                }
+            }
+        }
+        Ok(IndexConsistencyReport {
+            checked_count: end.saturating_sub(start),
+            missing_count,
+            consistent: missing_count == 0,
+            next_cursor: end,
+            has_more: end < total,
+        })
+    }
+
+    // ── Admin ────────────────────────────────────────────────────────────
+
+    /// # Configure the access-control admin
+    ///
+    /// The first caller wins; every later call returns
+    /// [`Error::AlreadyInitialized`]. An unconfigured contract is open rather
+    /// than broken: every allowlist and policy starts empty.
+    pub fn initialize(env: Env, admin: Address) -> Result<(), Error> {
+        if env.storage().instance().has(&DataKey::Admin) {
+            return Err(Error::AlreadyInitialized);
+        }
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        Ok(())
+    }
+
+    /// Alias of [`Self::initialize`], kept for clients built against it.
+    pub fn configure_admin(env: Env, admin: Address) -> Result<(), Error> {
+        Self::initialize(env, admin)
+    }
+
+    /// The configured admin, or `None` when the contract is unconfigured.
+    pub fn admin(env: Env) -> Option<Address> {
+        load_admin(&env)
+    }
+
+    /// Hand the admin role to a new address. Both parties must sign.
+    ///
+    /// # Errors
+    /// * [`Error::Unauthorized`] — `admin` is not the current admin.
+    pub fn set_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
+        require_admin(&env, &admin)?;
+        new_admin.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        Ok(())
+    }
+
+    /// # Bound how long a submission may claim to be fresh
+    ///
+    /// `None` removes the bound.
+    ///
+    /// # Errors
+    /// * [`Error::Unauthorized`] — `actor` is not the configured admin.
+    pub fn set_max_validity_window(
+        env: Env,
+        actor: Address,
+        max_validity_window_secs: Option<u64>,
+    ) -> Result<(), Error> {
+        require_admin(&env, &actor)?;
+        match max_validity_window_secs {
+            Some(max) => env
+                .storage()
+                .instance()
+                .set(&DataKey::MaxValidityWindow, &max),
+            None => env.storage().instance().remove(&DataKey::MaxValidityWindow),
+        }
+        ValidityWindowPolicyUpdated {
+            actor,
+            max_validity_window_secs,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// The configured maximum validity window, or `None` when unbounded.
+    pub fn max_validity_window(env: Env) -> Option<u64> {
+        env.storage().instance().get(&DataKey::MaxValidityWindow)
+    }
+
+    /// # Enable or disable a category
+    ///
+    /// # Errors
+    /// * [`Error::Unauthorized`] — `actor` is not the configured admin.
+    pub fn set_category_enabled(
+        env: Env,
+        actor: Address,
+        category: Symbol,
+        enabled: bool,
+    ) -> Result<(), Error> {
+        require_admin(&env, &actor)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::CategoryPolicy(category.clone()), &enabled);
+        CategoryPolicyUpdated {
+            actor,
+            category,
+            enabled,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Whether submissions in `category` are accepted. No entry means enabled.
+    pub fn is_category_enabled(env: Env, category: Symbol) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::CategoryPolicy(category))
+            .unwrap_or(true)
+    }
+
+    /// # Deprecate or restore a category (CT-07)
+    ///
+    /// Admin-only. A deprecated category refuses new submissions with
+    /// [`Error::CategoryDeprecated`] while all prior records stay readable and
+    /// unchanged.
+    ///
+    /// # Errors
+    /// * [`Error::Unauthorized`] — `actor` is not the configured admin.
+    /// * [`Error::InvalidCategory`] — not a registry identifier.
+    pub fn set_category_deprecated(
+        env: Env,
+        actor: Address,
+        category: Symbol,
+        deprecated: bool,
+    ) -> Result<(), Error> {
+        require_admin(&env, &actor)?;
+        if !registry::is_supported_category(&env, &category) {
+            return Err(Error::InvalidCategory);
+        }
+        env.storage().instance().set(
+            &DataKey::CategoryDeprecatedState(category.clone()),
+            &deprecated,
+        );
+        CategoryDeprecationUpdated {
+            actor,
+            category,
+            deprecated,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Alias for [`Self::set_category_deprecated`] (CT-07).
+    pub fn deprecate_category(
+        env: Env,
+        admin: Address,
+        category: Symbol,
+        deprecated: bool,
+    ) -> Result<(), Error> {
+        Self::set_category_deprecated(env, admin, category, deprecated)
+    }
+
+    /// Whether `category` is deprecated. No entry means not deprecated.
+    pub fn is_category_deprecated(env: Env, category: Symbol) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::CategoryDeprecatedState(category))
+            .unwrap_or(false)
+    }
+
+    /// # Allow or deny a submitter
+    ///
+    /// # Errors
+    /// * [`Error::Unauthorized`] — `actor` is not the configured admin.
+    pub fn set_submitter_allowed(
+        env: Env,
+        actor: Address,
+        submitter: Address,
+        allowed: bool,
+    ) -> Result<(), Error> {
+        require_admin(&env, &actor)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::SubmitterPolicy(submitter.clone()), &allowed);
+        SubmitterPolicyUpdated {
+            actor,
+            submitter,
+            allowed,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Whether `submitter` may submit. No entry means allowed.
+    pub fn is_submitter_allowed(env: Env, submitter: Address) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::SubmitterPolicy(submitter))
+            .unwrap_or(true)
+    }
+
+    /// # Restrict which countries may receive submissions
+    ///
+    /// Narrows the static [`registry`]; it cannot widen it. An empty list
+    /// clears the restriction. Each country that leaves the list publishes a
+    /// [`CountryAllowlistRemoved`] event.
+    ///
+    /// # Errors
+    /// * [`Error::Unauthorized`] — caller is not the admin.
+    /// * [`Error::InvalidCountry`] — an entry is not a registry identifier.
+    pub fn set_country_allowlist(
+        env: Env,
+        admin: Address,
+        countries: Vec<Symbol>,
+    ) -> Result<(), Error> {
+        require_admin(&env, &admin)?;
+        for country in countries.iter() {
+            if !registry::is_supported_country(&env, &country) {
+                return Err(Error::InvalidCountry);
+            }
+        }
+        let previous = Self::get_country_allowlist(env.clone());
+        env.storage()
+            .instance()
+            .set(&DataKey::CountryAllowlist, &countries);
+        for c in previous.iter() {
+            if !countries.iter().any(|n| n == c) {
+                CountryAllowlistRemoved {
+                    country_iso: c,
+                    admin: admin.clone(),
+                }
+                .publish(&env);
+            }
+        }
+        Ok(())
+    }
+
+    /// The configured country allowlist. Empty means unrestricted.
+    pub fn get_country_allowlist(env: Env) -> Vec<Symbol> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CountryAllowlist)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// # Restrict which categories may receive submissions
+    ///
+    /// As with the country allowlist, an empty list clears the restriction.
+    ///
+    /// # Errors
+    /// * [`Error::Unauthorized`] — caller is not the admin.
+    /// * [`Error::InvalidCategory`] — an entry is not a registry identifier.
+    pub fn set_category_allowlist(
+        env: Env,
+        admin: Address,
+        categories: Vec<Symbol>,
+    ) -> Result<(), Error> {
+        require_admin(&env, &admin)?;
+        for category in categories.iter() {
+            if !registry::is_supported_category(&env, &category) {
+                return Err(Error::InvalidCategory);
+            }
+        }
+        let previous = Self::get_category_allowlist(env.clone());
+        env.storage()
+            .instance()
+            .set(&DataKey::CategoryAllowlist, &categories);
+        for c in previous.iter() {
+            if !categories.iter().any(|n| n == c) {
+                CategoryAllowlistRemoved {
+                    category: c,
+                    admin: admin.clone(),
+                }
+                .publish(&env);
+            }
+        }
+        Ok(())
+    }
+
+    /// The configured category allowlist. Empty means unrestricted.
+    pub fn get_category_allowlist(env: Env) -> Vec<Symbol> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CategoryAllowlist)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// #1080 — category-specific max price (`1..=MAX_PRICE`), or clear with
+    /// `None`.
+    ///
+    /// # Errors
+    /// * [`Error::Unauthorized`] — caller is not the admin.
+    /// * [`Error::InvalidCategory`] — not a registry identifier.
+    /// * [`Error::NonPositiveAmount`] / [`Error::ValueAboveMaximum`] — out of
+    ///   range.
+    pub fn set_category_max_price(
+        env: Env,
+        admin: Address,
+        category: Symbol,
+        max_price: Option<i128>,
+    ) -> Result<(), Error> {
+        require_admin(&env, &admin)?;
+        if !registry::is_supported_category(&env, &category) {
+            return Err(Error::InvalidCategory);
+        }
+        match max_price {
+            Some(m) if m <= 0 => return Err(Error::NonPositiveAmount),
+            Some(m) if m > MAX_PRICE => return Err(Error::ValueAboveMaximum),
+            Some(m) => env
+                .storage()
+                .instance()
+                .set(&DataKey::CategoryMaxPrice(category), &m),
+            None => env
+                .storage()
+                .instance()
+                .remove(&DataKey::CategoryMaxPrice(category)),
+        }
+        Ok(())
+    }
+
+    /// The effective price ceiling for `category`.
+    pub fn get_category_max_price(env: Env, category: Symbol) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::CategoryMaxPrice(category))
+            .unwrap_or(MAX_PRICE)
+    }
+
+    /// Set or clear the country-level submission cap per ledger window.
+    pub fn set_country_submission_cap(
+        env: Env,
+        admin: Address,
+        country_iso: Symbol,
+        cap: Option<u32>,
+    ) -> Result<(), Error> {
+        require_admin(&env, &admin)?;
+        if !registry::is_supported_country(&env, &country_iso) {
+            return Err(Error::InvalidCountry);
+        }
+        let key = DataKey::CountrySubmissionCap(country_iso);
+        match cap {
+            Some(limit) => env.storage().instance().set(&key, &limit),
+            None => env.storage().instance().remove(&key),
+        }
+        Ok(())
+    }
+
+    /// The configured country submission cap, or `None` when uncapped.
+    pub fn get_country_submission_cap(env: Env, country_iso: Symbol) -> Option<u32> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CountrySubmissionCap(country_iso))
+    }
+
+    /// Set the metadata version for a category.
+    pub fn set_category_version(
+        env: Env,
+        admin: Address,
+        category: Symbol,
+        version: u32,
+    ) -> Result<(), Error> {
+        require_admin(&env, &admin)?;
+        if !registry::is_supported_category(&env, &category) {
+            return Err(Error::InvalidCategory);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::CategoryVersion(category), &version);
+        Ok(())
+    }
+
+    /// The current metadata version for a category.
+    pub fn get_category_version(env: Env, category: Symbol) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::CategoryVersion(category))
+            .unwrap_or(CATEGORY_VERSION)
+    }
+
+    /// # Restrict which submitters may write which categories
+    ///
+    /// Replaces the whole policy. An empty policy imposes no restriction; an
+    /// entry with an empty `categories` grants every category. To remove one
+    /// submitter without resending the list, use
+    /// [`Self::revoke_authorization`].
+    ///
+    /// # Errors
+    /// * [`Error::Unauthorized`] — caller is not the admin.
+    /// * [`Error::InvalidCategory`] — a named category is not a registry
+    ///   identifier.
+    pub fn set_authorizations(
+        env: Env,
+        admin: Address,
+        policy: Vec<Authorization>,
+    ) -> Result<(), Error> {
+        require_admin(&env, &admin)?;
+        for entry in policy.iter() {
+            for category in entry.categories.iter() {
+                if !registry::is_supported_category(&env, &category) {
+                    return Err(Error::InvalidCategory);
+                }
+            }
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Authorizations, &policy);
+        Ok(())
+    }
+
+    /// # Revoke one submitter's authorization (#1082)
+    ///
+    /// Removes every policy entry for `submitter` and leaves all other grants
+    /// exactly as they were, in their original order. Publishes
+    /// [`AuthorizationRevoked`] after the write.
+    ///
+    /// Revoking the **last** remaining entry is refused: an empty policy means
+    /// "unrestricted", so removing the only grant would silently open the
+    /// vault to every address — the opposite of a revocation. To lift the
+    /// policy deliberately, call [`Self::set_authorizations`] with an empty
+    /// list.
+    ///
+    /// # Errors
+    /// * [`Error::Unauthorized`] — caller is not the admin.
+    /// * [`Error::AuthorizationNotFound`] — `submitter` has no entry.
+    /// * [`Error::LastAuthorization`] — this is the only remaining entry.
+    pub fn revoke_authorization(
+        env: Env,
+        admin: Address,
+        submitter: Address,
+    ) -> Result<(), Error> {
+        require_admin(&env, &admin)?;
+
+        let policy = Self::get_authorizations(env.clone());
+        let mut kept = Vec::new(&env);
+        let mut revoked: Option<Vec<Symbol>> = None;
+        for entry in policy.iter() {
+            if entry.submitter == submitter {
+                // `submitter_allowed` honours the first entry, so that is the
+                // grant the submitter actually held.
+                if revoked.is_none() {
+                    revoked = Some(entry.categories.clone());
+                }
+            } else {
+                kept.push_back(entry);
+            }
+        }
+
+        let categories = revoked.ok_or(Error::AuthorizationNotFound)?;
+        if kept.is_empty() {
+            return Err(Error::LastAuthorization);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::Authorizations, &kept);
+
+        AuthorizationRevoked {
+            submitter,
+            admin,
+            categories,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// The configured submitter policy. Empty means unrestricted.
+    pub fn get_authorizations(env: Env) -> Vec<Authorization> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Authorizations)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Whether `submitter` may currently write `category` under the policy.
+    pub fn is_submitter_authorized(env: Env, submitter: Address, category: Symbol) -> bool {
+        submitter_allowed(&env, &submitter, &category)
+    }
+
+    /// Whether `country` currently passes the allowlist.
+    pub fn is_country_allowed(env: Env, country: Symbol) -> bool {
+        country_allowed(&env, &country)
+    }
+
+    /// Whether `category` currently passes the allowlist.
+    pub fn is_category_allowed(env: Env, category: Symbol) -> bool {
+        category_allowed(&env, &category)
+    }
+
+    // ── Registry views ───────────────────────────────────────────────────
+
+    /// Whether `from -> to` is a permitted status transition.
+    ///
+    /// Derived from the same [`SubmissionStatus::can_transition_to`] the
+    /// mutator uses, so the view can never disagree with the enforcement.
+    pub fn can_transition(from: SubmissionStatus, to: SubmissionStatus) -> bool {
+        from.can_transition_to(to)
+    }
+
+    /// Whether `reason` is accepted by [`Self::set_status_with_reason`] for a
+    /// move to `to`.
+    pub fn is_valid_status_reason(reason: u32, to: SubmissionStatus) -> bool {
+        status_reason::allows(reason, to)
+    }
+
+    /// The supported ISO 3166-1 alpha-2 country codes.
+    pub fn supported_countries(env: Env) -> Vec<Symbol> {
+        registry::countries(&env)
+    }
+
+    /// The supported cost-of-living basket categories.
+    pub fn supported_categories(env: Env) -> Vec<Symbol> {
+        registry::categories(&env)
+    }
+
+    /// The registry version this build was compiled against.
+    pub fn registry_version(_env: Env) -> u32 {
+        registry::VERSION
+    }
+
+    // ── Pure helpers, callable off-chain ─────────────────────────────────
+
+    /// Add two `i128` values, failing safely on overflow.
+    pub fn safe_add(_env: Env, a: i128, b: i128) -> Result<i128, Error> {
         guards::checked_add_i128(a, b)
     }
 
     /// Multiply two `i128` values, failing safely on overflow.
-    ///
-    /// # Errors
-    /// * [`Error::ArithmeticOverflowMul`] — result would overflow `i128`.
-    pub fn safe_mul(env: Env, a: i128, b: i128) -> Result<i128, Error> {
-        let _ = env;
+    pub fn safe_mul(_env: Env, a: i128, b: i128) -> Result<i128, Error> {
         guards::checked_mul_i128(a, b)
     }
-}
 
-// ── Tests ─────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use soroban_sdk::{testutils::Address as _, Env};
-
-    fn make_env() -> Env {
-        Env::default()
-    }
-
-    fn deploy(env: &Env) -> PriceVaultClient {
-        let contract_id = env.register(PriceVault, ());
-        PriceVaultClient::new(env, &contract_id)
-    }
-
-    fn sym(env: &Env, s: &str) -> Symbol {
-        Symbol::new(env, s)
-    }
-
-    // ── guards::require_positive_price ────────────────────────────────────
-
-    #[test]
-    fn guard_zero_price_rejected() {
-        assert_eq!(guards::require_positive_price(0), Err(Error::ZeroPrice));
-    }
-
-    #[test]
-    fn guard_negative_price_rejected() {
-        assert_eq!(guards::require_positive_price(-1), Err(Error::NegativePrice));
-        assert_eq!(
-            guards::require_positive_price(i128::MIN),
-            Err(Error::NegativePrice)
-        );
-    }
-
-    #[test]
-    fn guard_positive_price_accepted() {
-        assert!(guards::require_positive_price(1).is_ok());
-        assert!(guards::require_positive_price(i128::MAX).is_ok());
-    }
-
-    // ── guards::require_positive_u64 ─────────────────────────────────────
-
-    #[test]
-    fn guard_zero_u64_rejected() {
-        assert_eq!(guards::require_positive_u64(0), Err(Error::ZeroValue));
-    }
-
-    #[test]
-    fn guard_positive_u64_accepted() {
-        assert!(guards::require_positive_u64(1).is_ok());
-        assert!(guards::require_positive_u64(u64::MAX).is_ok());
-    }
-
-    // ── guards::require_positive_i128 ────────────────────────────────────
-
-    #[test]
-    fn guard_zero_i128_rejected() {
-        assert_eq!(
-            guards::require_positive_i128(0),
-            Err(Error::NonPositiveAmount)
-        );
-    }
-
-    #[test]
-    fn guard_negative_i128_rejected() {
-        assert_eq!(
-            guards::require_positive_i128(-1),
-            Err(Error::NonPositiveAmount)
-        );
-        assert_eq!(
-            guards::require_positive_i128(i128::MIN),
-            Err(Error::NonPositiveAmount)
-        );
-    }
-
-    #[test]
-    fn guard_positive_i128_accepted() {
-        assert!(guards::require_positive_i128(1).is_ok());
-        assert!(guards::require_positive_i128(i128::MAX).is_ok());
-    }
-
-    // ── guards::checked_add_u64 ───────────────────────────────────────────
-
-    #[test]
-    fn checked_add_u64_normal() {
-        assert_eq!(guards::checked_add_u64(100, 200), Ok(300));
-    }
-
-    #[test]
-    fn checked_add_u64_overflow_rejected() {
-        assert_eq!(
-            guards::checked_add_u64(u64::MAX, 1),
-            Err(Error::ArithmeticOverflow)
-        );
-    }
-
-    #[test]
-    fn checked_add_u64_max_plus_zero() {
-        // Adding zero to MAX is valid.
-        assert_eq!(guards::checked_add_u64(u64::MAX, 0), Ok(u64::MAX));
-    }
-
-    // ── guards::checked_add_i128 ──────────────────────────────────────────
-
-    #[test]
-    fn checked_add_i128_normal() {
-        assert_eq!(guards::checked_add_i128(50, 50), Ok(100));
-    }
-
-    #[test]
-    fn checked_add_i128_positive_overflow_rejected() {
-        assert_eq!(
-            guards::checked_add_i128(i128::MAX, 1),
-            Err(Error::ArithmeticOverflow)
-        );
-    }
-
-    #[test]
-    fn checked_add_i128_negative_overflow_rejected() {
-        assert_eq!(
-            guards::checked_add_i128(i128::MIN, -1),
-            Err(Error::ArithmeticOverflow)
-        );
-    }
-
-    // ── guards::checked_mul_i128 ──────────────────────────────────────────
-
-    #[test]
-    fn checked_mul_i128_normal() {
-        assert_eq!(guards::checked_mul_i128(3, 4), Ok(12));
-    }
-
-    #[test]
-    fn checked_mul_i128_overflow_rejected() {
-        assert_eq!(
-            guards::checked_mul_i128(i128::MAX, 2),
-            Err(Error::ArithmeticOverflowMul)
-        );
-    }
-
-    #[test]
-    fn checked_mul_i128_negative_times_negative() {
-        // -i128::MAX * 2 overflows: -(2^127 - 1) * 2 = -(2^128 - 2) < i128::MIN.
-        assert_eq!(
-            guards::checked_mul_i128(i128::MIN, -1),
-            Err(Error::ArithmeticOverflowMul)
-        );
-    }
-
-    // ── submit: fail-safe price validation ───────────────────────────────
-
-    #[test]
-    fn submit_zero_price_rejected() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        let err = client
-            .try_submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &0, &100_u64)
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::ZeroPrice);
-    }
-
-    #[test]
-    fn submit_negative_price_rejected() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        let err = client
-            .try_submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &-1, &100_u64)
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::NegativePrice);
-    }
-
-    #[test]
-    fn submit_very_negative_price_rejected() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        let err = client
-            .try_submit(
-                &submitter,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &i128::MIN,
-                &100_u64,
-            )
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::NegativePrice);
-    }
-
-    #[test]
-    fn submit_zero_timestamp_rejected() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        let err = client
-            .try_submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &100, &0_u64)
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::InvalidTimestamp);
-    }
-
-    #[test]
-    fn submit_valid_values_succeeds() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
-        client
-            .submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &1_000, &100_u64)
-            .unwrap();
-
-        let got = client.get(&sym(&env, "NG"), &sym(&env, "Food"), &100_u64).unwrap();
-        assert_eq!(got.value, 1_000);
-    }
-
-    // ── safe_add / safe_mul contract entry points ─────────────────────────
-
-    #[test]
-    fn safe_add_normal() {
-        let env = make_env();
-        let client = deploy(&env);
-        assert_eq!(client.safe_add(&10, &20), Ok(30));
-    }
-
-    #[test]
-    fn safe_add_overflow_returns_error() {
-        let env = make_env();
-        let client = deploy(&env);
-        assert_eq!(
-            client.try_safe_add(&i128::MAX, &1).unwrap_err().unwrap(),
-            Error::ArithmeticOverflow
-        );
-    }
-
-    #[test]
-    fn safe_mul_normal() {
-        let env = make_env();
-        let client = deploy(&env);
-        assert_eq!(client.safe_mul(&6, &7), Ok(42));
-    }
-
-    #[test]
-    fn safe_mul_overflow_returns_error() {
-        let env = make_env();
-        let client = deploy(&env);
-        assert_eq!(
-            client.try_safe_mul(&i128::MAX, &2).unwrap_err().unwrap(),
-            Error::ArithmeticOverflowMul
-        );
-    }
-
-    /// Validate a submit payload against the schema without committing any
-    /// state.
-    ///
-    /// Useful for SDK clients that want to pre-validate arguments before
-    /// constructing a transaction, and for cross-contract callers that need
-    /// to confirm a payload is structurally sound before forwarding it.
-    ///
-    /// Returns `Ok(())` on a valid payload; a specific [`Error`] variant on
-    /// the first failing constraint.
+    /// Validate a submit payload without committing any state.
     pub fn validate_submit_payload(
-        env: Env,
+        _env: Env,
         country_iso: Symbol,
         category: Symbol,
         value: i128,
         timestamp: u64,
     ) -> Result<(), Error> {
-        let _ = env;
         payload::validate(
             SUBMIT_SCHEMA,
             &payload::SubmitPayload {
@@ -2356,352 +2362,1067 @@ mod tests {
     }
 }
 
-// ── Tests ─────────────────────────────────────────────────────────────────────
+// ── Internal helpers (not contract entry points) ─────────────────────────────
+
+impl PriceVault {
+    /// `valid_from + validity_window_secs`, refusing rather than clamping.
+    fn resolve_window(valid_from: u64, validity_window_secs: u64) -> Result<u64, Error> {
+        if validity_window_secs == 0 {
+            return Err(Error::InvalidWindow);
+        }
+        valid_from
+            .checked_add(validity_window_secs)
+            .ok_or(Error::InvalidWindow)
+    }
+
+    /// The shared body of `set_status` and `set_status_with_reason`.
+    ///
+    /// The record is left byte-for-byte unchanged, and nothing is emitted,
+    /// when a transition is refused.
+    fn apply_status(
+        env: &Env,
+        verifier: Address,
+        country_iso: Symbol,
+        category: Symbol,
+        timestamp: u64,
+        new_status: SubmissionStatus,
+        reason: u32,
+    ) -> Result<(), Error> {
+        verifier.require_auth();
+
+        let key = DataKey::Price(country_iso.clone(), category.clone(), timestamp);
+        let mut submission: PriceSubmission = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NotFound)?;
+
+        if !submission.status.can_transition_to(new_status) {
+            return Err(Error::InvalidTransition);
+        }
+
+        let prior_status = submission.status;
+        submission.status = new_status;
+        env.storage().persistent().set(&key, &submission);
+
+        StatusChanged {
+            country_iso,
+            category,
+            timestamp,
+            actor: verifier,
+            prior_status,
+            new_status,
+            reason,
+        }
+        .publish(env);
+
+        Ok(())
+    }
+
+    fn load_index(env: &Env, country_iso: &Symbol, category: &Symbol) -> Vec<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SubmissionIndex(
+                country_iso.clone(),
+                category.clone(),
+            ))
+            .unwrap_or_else(|| Vec::new(env))
+    }
+
+    /// Load records for each timestamp, skipping any that are absent.
+    fn collect_submissions(
+        env: &Env,
+        country_iso: &Symbol,
+        category: &Symbol,
+        timestamps: &Vec<u64>,
+    ) -> Vec<PriceSubmission> {
+        let mut result = Vec::new(env);
+        for ts in timestamps.iter() {
+            let key = DataKey::Price(country_iso.clone(), category.clone(), ts);
+            if let Some(submission) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, PriceSubmission>(&key)
+            {
+                result.push_back(submission);
+            }
+        }
+        result
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
-    use soroban_sdk::{testutils::Address as _, Env};
+    use soroban_sdk::{
+        testutils::{Address as _, Events as _},
+        vec, Env,
+    };
 
     fn make_env() -> Env {
         Env::default()
     }
 
-    fn deploy(env: &Env) -> PriceVaultClient {
+    fn deploy(env: &Env) -> PriceVaultClient<'_> {
         let contract_id = env.register(PriceVault, ());
         PriceVaultClient::new(env, &contract_id)
+    }
+
+    /// Deploy with an admin configured. Mocks all auths.
+    fn deploy_with_admin(env: &Env) -> (PriceVaultClient<'_>, Address, Address) {
+        env.mock_all_auths();
+        let client = deploy(env);
+        let admin = Address::generate(env);
+        let submitter = Address::generate(env);
+        client.initialize(&admin);
+        (client, admin, submitter)
     }
 
     fn sym(env: &Env, s: &str) -> Symbol {
         Symbol::new(env, s)
     }
 
-    // ── Pure validate() unit tests (no Env needed) ────────────────────────
-
-    fn make_valid_payload(env: &Env) -> (Symbol, Symbol) {
-        (sym(env, "NG"), sym(env, "Food"))
-    }
-
-    #[test]
-    fn valid_payload_passes_schema() {
-        let env = Env::default();
-        let (country, category) = make_valid_payload(&env);
-        let result = payload::validate(
-            SUBMIT_SCHEMA,
-            &payload::SubmitPayload {
-                country_iso: &country,
-                category: &category,
-                value: 1_000,
-                timestamp: 100,
-                schema_version: SCHEMA_VERSION,
-            },
+    /// Submit with the default validity window.
+    fn submit_ok(
+        client: &PriceVaultClient,
+        submitter: &Address,
+        country: &Symbol,
+        category: &Symbol,
+        value: i128,
+        valid_from: u64,
+    ) {
+        client.submit(
+            submitter,
+            country,
+            category,
+            &value,
+            &valid_from,
+            &DEFAULT_VALIDITY_WINDOW_SECS,
         );
-        assert!(result.is_ok());
     }
 
-    #[test]
-    fn zero_timestamp_fails_u64_non_zero() {
-        let env = Env::default();
-        let (country, category) = make_valid_payload(&env);
-        let err = payload::validate(
-            SUBMIT_SCHEMA,
-            &payload::SubmitPayload {
-                country_iso: &country,
-                category: &category,
-                value: 1_000,
-                timestamp: 0,
-                schema_version: SCHEMA_VERSION,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, Error::ZeroNotAllowed);
-    }
-
-    #[test]
-    fn zero_value_fails_i128_positive() {
-        let env = Env::default();
-        let (country, category) = make_valid_payload(&env);
-        let err = payload::validate(
-            SUBMIT_SCHEMA,
-            &payload::SubmitPayload {
-                country_iso: &country,
-                category: &category,
-                value: 0,
-                timestamp: 100,
-                schema_version: SCHEMA_VERSION,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, Error::ZeroNotAllowed);
-    }
-
-    #[test]
-    fn negative_value_fails_i128_positive() {
-        let env = Env::default();
-        let (country, category) = make_valid_payload(&env);
-        let err = payload::validate(
-            SUBMIT_SCHEMA,
-            &payload::SubmitPayload {
-                country_iso: &country,
-                category: &category,
-                value: -1,
-                timestamp: 100,
-                schema_version: SCHEMA_VERSION,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, Error::NegativeNotAllowed);
-    }
-
-    #[test]
-    fn value_above_ceiling_fails_i128_max() {
-        let env = Env::default();
-        let (country, category) = make_valid_payload(&env);
-        // SUBMIT_SCHEMA ceiling is 1_000_000_000_000
-        let err = payload::validate(
-            SUBMIT_SCHEMA,
-            &payload::SubmitPayload {
-                country_iso: &country,
-                category: &category,
-                value: 1_000_000_000_001,
-                timestamp: 100,
-                schema_version: SCHEMA_VERSION,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, Error::ValueAboveMaximum);
-    }
-
-    #[test]
-    fn value_at_ceiling_passes() {
-        let env = Env::default();
-        let (country, category) = make_valid_payload(&env);
-        let result = payload::validate(
-            SUBMIT_SCHEMA,
-            &payload::SubmitPayload {
-                country_iso: &country,
-                category: &category,
-                value: 1_000_000_000_000, // exactly at ceiling
-                timestamp: 100,
-                schema_version: SCHEMA_VERSION,
-            },
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn wrong_schema_version_fails_schema_version_constraint() {
-        let env = Env::default();
-        let (country, category) = make_valid_payload(&env);
-        let err = payload::validate(
-            SUBMIT_SCHEMA,
-            &payload::SubmitPayload {
-                country_iso: &country,
-                category: &category,
-                value: 1_000,
-                timestamp: 100,
-                schema_version: 99, // wrong version
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, Error::SchemaMismatch);
-    }
-
-    #[test]
-    fn correct_schema_version_passes() {
-        let env = Env::default();
-        let (country, category) = make_valid_payload(&env);
-        let result = payload::validate(
-            SUBMIT_SCHEMA,
-            &payload::SubmitPayload {
-                country_iso: &country,
-                category: &category,
-                value: 500,
-                timestamp: 42,
-                schema_version: SCHEMA_VERSION,
-            },
-        );
-        assert!(result.is_ok());
-    }
-
-    // ── Constraint::SymbolNonEmpty ────────────────────────────────────────
-
-    #[test]
-    fn empty_country_symbol_fails() {
-        let env = Env::default();
-        let empty = sym(&env, "");
-        let category = sym(&env, "Food");
-        // Only SymbolNonEmpty constraint for this test.
-        let schema = &[payload::Constraint::SymbolNonEmpty];
-        let err = payload::validate(
-            schema,
-            &payload::SubmitPayload {
-                country_iso: &empty,
-                category: &category,
-                value: 100,
-                timestamp: 1,
-                schema_version: SCHEMA_VERSION,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, Error::EmptySymbol);
-    }
-
-    // ── Constraint::I128NonNegative ───────────────────────────────────────
-
-    #[test]
-    fn i128_non_negative_accepts_zero() {
-        let env = Env::default();
-        let (country, category) = make_valid_payload(&env);
-        let schema = &[payload::Constraint::I128NonNegative];
-        let result = payload::validate(
-            schema,
-            &payload::SubmitPayload {
-                country_iso: &country,
-                category: &category,
-                value: 0,
-                timestamp: 1,
-                schema_version: SCHEMA_VERSION,
-            },
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn i128_non_negative_rejects_negative() {
-        let env = Env::default();
-        let (country, category) = make_valid_payload(&env);
-        let schema = &[payload::Constraint::I128NonNegative];
-        let err = payload::validate(
-            schema,
-            &payload::SubmitPayload {
-                country_iso: &country,
-                category: &category,
-                value: -100,
-                timestamp: 1,
-                schema_version: SCHEMA_VERSION,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, Error::NegativeNotAllowed);
-    }
-
-    // ── Constraint evaluation order ───────────────────────────────────────
-
-    #[test]
-    fn first_failing_constraint_is_returned() {
-        // Schema: U64NonZero, then I128Positive.
-        // Both timestamp=0 and value=-1 are invalid.
-        // U64NonZero is first, so ZeroNotAllowed must be the error.
-        let env = Env::default();
-        let (country, category) = make_valid_payload(&env);
-        let schema = &[
-            payload::Constraint::U64NonZero,
-            payload::Constraint::I128Positive,
-        ];
-        let err = payload::validate(
-            schema,
-            &payload::SubmitPayload {
-                country_iso: &country,
-                category: &category,
-                value: -1,
-                timestamp: 0,
-                schema_version: SCHEMA_VERSION,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, Error::ZeroNotAllowed); // not NegativeNotAllowed
-    }
-
-    // ── Contract entry points ─────────────────────────────────────────────
-
-    #[test]
-    fn submit_valid_payload_succeeds() {
-        let env = make_env();
-        let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
-        env.mock_all_auths();
+    fn submit_err(
+        client: &PriceVaultClient,
+        submitter: &Address,
+        country: &Symbol,
+        category: &Symbol,
+        value: i128,
+        valid_from: u64,
+        window: u64,
+    ) -> Error {
         client
-            .submit(
-                &submitter,
-                &sym(&env, "NG"),
-                &sym(&env, "Food"),
-                &1_000,
-                &100_u64,
-            )
-            .unwrap();
+            .try_submit(submitter, country, category, &value, &valid_from, &window)
+            .unwrap_err()
+            .unwrap()
+    }
 
-        let got = client.get(&sym(&env, "NG"), &sym(&env, "Food"), &100_u64).unwrap();
-        assert_eq!(got.value, 1_000);
+    // ── guards ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn guard_price_bounds() {
+        assert_eq!(guards::require_positive_price(0), Err(Error::ZeroPrice));
+        assert_eq!(guards::require_positive_price(-1), Err(Error::NegativePrice));
+        assert_eq!(
+            guards::require_positive_price(i128::MIN),
+            Err(Error::NegativePrice)
+        );
+        assert!(guards::require_positive_price(1).is_ok());
+        assert!(guards::require_positive_price(i128::MAX).is_ok());
     }
 
     #[test]
-    fn submit_zero_value_rejected_by_schema() {
+    fn guard_u64_and_i128_bounds() {
+        assert_eq!(guards::require_positive_u64(0), Err(Error::ZeroValue));
+        assert!(guards::require_positive_u64(1).is_ok());
+        assert_eq!(
+            guards::require_positive_i128(0),
+            Err(Error::NonPositiveAmount)
+        );
+        assert_eq!(
+            guards::require_positive_i128(-1),
+            Err(Error::NonPositiveAmount)
+        );
+        assert!(guards::require_positive_i128(1).is_ok());
+    }
+
+    #[test]
+    fn guard_checked_arithmetic() {
+        assert_eq!(guards::checked_add_u64(100, 200), Ok(300));
+        assert_eq!(guards::checked_add_u64(u64::MAX, 0), Ok(u64::MAX));
+        assert_eq!(
+            guards::checked_add_u64(u64::MAX, 1),
+            Err(Error::ArithmeticOverflow)
+        );
+        assert_eq!(guards::checked_add_i128(50, 50), Ok(100));
+        assert_eq!(
+            guards::checked_add_i128(i128::MAX, 1),
+            Err(Error::ArithmeticOverflow)
+        );
+        assert_eq!(
+            guards::checked_add_i128(i128::MIN, -1),
+            Err(Error::ArithmeticOverflow)
+        );
+        assert_eq!(guards::checked_mul_i128(3, 4), Ok(12));
+        assert_eq!(
+            guards::checked_mul_i128(i128::MAX, 2),
+            Err(Error::ArithmeticOverflowMul)
+        );
+        assert_eq!(
+            guards::checked_mul_i128(i128::MIN, -1),
+            Err(Error::ArithmeticOverflowMul)
+        );
+    }
+
+    // ── payload validate ─────────────────────────────────────────────────
+
+    fn payload<'a>(
+        country: &'a Symbol,
+        category: &'a Symbol,
+        value: i128,
+        timestamp: u64,
+    ) -> payload::SubmitPayload<'a> {
+        payload::SubmitPayload {
+            country_iso: country,
+            category,
+            value,
+            timestamp,
+            schema_version: SCHEMA_VERSION,
+        }
+    }
+
+    #[test]
+    fn validate_rejects_bad_values() {
+        let env = make_env();
+        let ng = sym(&env, "NG");
+        let food = sym(&env, "Food");
+        let empty = sym(&env, "");
+
+        assert_eq!(
+            payload::validate(SUBMIT_SCHEMA, &payload(&ng, &food, 0, 1)),
+            Err(Error::ZeroNotAllowed)
+        );
+        assert_eq!(
+            payload::validate(SUBMIT_SCHEMA, &payload(&ng, &food, -1, 1)),
+            Err(Error::NegativeNotAllowed)
+        );
+        assert_eq!(
+            payload::validate(SUBMIT_SCHEMA, &payload(&ng, &food, 100, 0)),
+            Err(Error::ZeroNotAllowed)
+        );
+        assert_eq!(
+            payload::validate(SUBMIT_SCHEMA, &payload(&ng, &food, MAX_PRICE + 1, 1)),
+            Err(Error::ValueAboveMaximum)
+        );
+        assert_eq!(
+            payload::validate(SUBMIT_SCHEMA, &payload(&empty, &food, 100, 1)),
+            Err(Error::EmptySymbol)
+        );
+        assert!(payload::validate(SUBMIT_SCHEMA, &payload(&ng, &food, 100, 1)).is_ok());
+        assert!(payload::validate(SUBMIT_SCHEMA, &payload(&ng, &food, MAX_PRICE, 1)).is_ok());
+    }
+
+    // ── registry ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn registry_recognises_known_identifiers() {
+        let env = make_env();
+        assert!(registry::is_supported_country(&env, &sym(&env, "NG")));
+        assert!(registry::is_supported_country(&env, &sym(&env, "US")));
+        assert!(!registry::is_supported_country(&env, &sym(&env, "ZZ")));
+        assert!(registry::is_supported_category(&env, &sym(&env, "Food")));
+        assert!(!registry::is_supported_category(&env, &sym(&env, "Weapons")));
+        assert_eq!(registry::countries(&env).len(), registry::COUNTRY_CODES.len() as u32);
+        assert_eq!(registry::categories(&env).len(), registry::CATEGORIES.len() as u32);
+    }
+
+    // ── submit ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn submit_stores_window_bounds_and_pending_status() {
         let env = make_env();
         let client = deploy(&env);
         let submitter = Address::generate(&env);
-
+        let country = sym(&env, "NG");
+        let category = sym(&env, "Food");
         env.mock_all_auths();
-        let err = client
-            .try_submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &0, &100_u64)
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::ZeroNotAllowed);
+
+        submit_ok(&client, &submitter, &country, &category, 1_000, 1_000);
+
+        let s = client.get(&country, &category, &1_000).unwrap();
+        assert_eq!(s.valid_from, 1_000);
+        assert_eq!(s.valid_until, 1_000 + DEFAULT_VALIDITY_WINDOW_SECS);
+        assert_eq!(s.timestamp, 1_000);
+        assert_eq!(s.value, 1_000);
+        assert_eq!(s.submitter, submitter);
+        assert_eq!(s.status, SubmissionStatus::Pending);
     }
 
     #[test]
-    fn submit_negative_value_rejected_by_schema() {
+    fn submit_rejects_unknown_identifiers() {
         let env = make_env();
         let client = deploy(&env);
-        let submitter = Address::generate(&env);
-
+        let s = Address::generate(&env);
         env.mock_all_auths();
-        let err = client
-            .try_submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &-500, &100_u64)
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::NegativeNotAllowed);
+        let w = DEFAULT_VALIDITY_WINDOW_SECS;
+
+        assert_eq!(
+            submit_err(&client, &s, &sym(&env, "ZZ"), &sym(&env, "Food"), 100, 1_000, w),
+            Error::InvalidCountry
+        );
+        assert_eq!(
+            submit_err(&client, &s, &sym(&env, "NG"), &sym(&env, "Weapons"), 100, 1_000, w),
+            Error::InvalidCategory
+        );
     }
 
     #[test]
-    fn submit_zero_timestamp_rejected_by_schema() {
+    fn submit_rejects_bad_values_before_auth() {
         let env = make_env();
         let client = deploy(&env);
-        let submitter = Address::generate(&env);
+        let s = Address::generate(&env);
+        let c = sym(&env, "NG");
+        let k = sym(&env, "Food");
+        let w = DEFAULT_VALIDITY_WINDOW_SECS;
+        // No mock_all_auths: each refusal must happen before require_auth.
 
+        assert_eq!(submit_err(&client, &s, &c, &k, 0, 1_000, w), Error::ZeroNotAllowed);
+        assert_eq!(submit_err(&client, &s, &c, &k, -1, 1_000, w), Error::NegativeNotAllowed);
+        assert_eq!(submit_err(&client, &s, &c, &k, 100, 0, w), Error::ZeroNotAllowed);
+        assert_eq!(
+            submit_err(&client, &s, &c, &k, MAX_PRICE + 1, 1_000, w),
+            Error::ValueAboveMaximum
+        );
+    }
+
+    #[test]
+    fn submit_rejects_bad_windows() {
+        let env = make_env();
+        let client = deploy(&env);
+        let s = Address::generate(&env);
+        let c = sym(&env, "NG");
+        let k = sym(&env, "Food");
         env.mock_all_auths();
-        let err = client
-            .try_submit(&submitter, &sym(&env, "NG"), &sym(&env, "Food"), &100, &0_u64)
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::ZeroNotAllowed);
+
+        assert_eq!(submit_err(&client, &s, &c, &k, 100, 1_000, 0), Error::InvalidWindow);
+        assert_eq!(submit_err(&client, &s, &c, &k, 100, u64::MAX, 1), Error::InvalidWindow);
     }
 
     #[test]
-    fn validate_submit_payload_entry_point_accepts_valid() {
+    fn resubmitting_the_same_key_is_refused() {
         let env = make_env();
         let client = deploy(&env);
+        let s = Address::generate(&env);
+        let c = sym(&env, "NG");
+        let k = sym(&env, "Food");
+        env.mock_all_auths();
 
-        let result = client
-            .validate_submit_payload(&sym(&env, "KE"), &sym(&env, "Rent"), &500, &50_u64);
-        assert!(result.is_ok());
+        submit_ok(&client, &s, &c, &k, 100, 10);
+        assert_eq!(
+            submit_err(&client, &s, &c, &k, 999, 10, DEFAULT_VALIDITY_WINDOW_SECS),
+            Error::DuplicateSubmission
+        );
+
+        let history = client.get_history(&c, &k);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.get(0).unwrap().value, 100);
     }
 
     #[test]
-    fn validate_submit_payload_entry_point_rejects_negative() {
+    fn a_duplicate_is_detected_per_key_component() {
+        let env = make_env();
+        let client = deploy(&env);
+        let s = Address::generate(&env);
+        let ng = sym(&env, "NG");
+        let gh = sym(&env, "GH");
+        let food = sym(&env, "Food");
+        let rent = sym(&env, "Rent");
+        env.mock_all_auths();
+
+        submit_ok(&client, &s, &ng, &food, 100, 10);
+        submit_ok(&client, &s, &ng, &food, 200, 11);
+        submit_ok(&client, &s, &ng, &rent, 300, 10);
+        submit_ok(&client, &s, &gh, &food, 400, 10);
+
+        assert_eq!(client.get_history(&ng, &food).len(), 2);
+        assert_eq!(client.get_history(&ng, &rent).len(), 1);
+        assert_eq!(client.get_history(&gh, &food).len(), 1);
+        assert_eq!(
+            submit_err(&client, &s, &ng, &food, 100, 10, DEFAULT_VALIDITY_WINDOW_SECS),
+            Error::DuplicateSubmission
+        );
+    }
+
+    #[test]
+    fn a_duplicate_is_detected_regardless_of_window_or_submitter() {
+        let env = make_env();
+        let client = deploy(&env);
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        let c = sym(&env, "NG");
+        let k = sym(&env, "Food");
+        env.mock_all_auths();
+
+        submit_ok(&client, &alice, &c, &k, 100, 10);
+        for (submitter, window) in [(&alice, 1_u64), (&bob, DEFAULT_VALIDITY_WINDOW_SECS)] {
+            assert_eq!(
+                submit_err(&client, submitter, &c, &k, 777, 10, window),
+                Error::DuplicateSubmission
+            );
+        }
+        assert_eq!(client.get(&c, &k, &10).unwrap().value, 100);
+        assert_eq!(client.get_history(&c, &k).len(), 1);
+    }
+
+    // ── validity window ──────────────────────────────────────────────────
+
+    #[test]
+    fn window_bounds_are_one_definition_of_the_window() {
         let env = make_env();
         let client = deploy(&env);
 
-        let err = client
-            .try_validate_submit_payload(
-                &sym(&env, "KE"),
-                &sym(&env, "Rent"),
-                &-1,
-                &50_u64,
-            )
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(err, Error::NegativeNotAllowed);
+        assert_eq!(
+            client.try_window_bounds(&1_000, &0).unwrap_err().unwrap(),
+            Error::InvalidWindow
+        );
+        assert_eq!(
+            client.try_window_bounds(&u64::MAX, &1).unwrap_err().unwrap(),
+            Error::InvalidWindow
+        );
+        assert_eq!(client.window_bounds(&0, &u64::MAX), u64::MAX);
+        assert_eq!(client.window_bounds(&1_000, &86_400), 87_400);
+    }
+
+    #[test]
+    fn the_window_is_inclusive_at_the_start_and_exclusive_at_expiry() {
+        let env = make_env();
+        let client = deploy(&env);
+        let s = Address::generate(&env);
+        let c = sym(&env, "NG");
+        let k = sym(&env, "Food");
+        env.mock_all_auths();
+
+        client.submit(&s, &c, &k, &100, &1_000_u64, &500_u64);
+        assert!(client.is_fresh(&c, &k, &1_000, &1_000));
+        assert!(client.is_fresh(&c, &k, &1_000, &1_499));
+        assert!(!client.is_fresh(&c, &k, &1_000, &1_500));
+        assert!(!client.is_fresh(&c, &k, &1_000, &999));
+        assert!(client.is_valid_at(&c, &k, &1_000, &1_000));
+    }
+
+    #[test]
+    fn consecutive_windows_do_not_overlap() {
+        let env = make_env();
+        let client = deploy(&env);
+        let s = Address::generate(&env);
+        let c = sym(&env, "NG");
+        let k = sym(&env, "Food");
+        env.mock_all_auths();
+
+        client.submit(&s, &c, &k, &100, &1_000_u64, &1_000_u64);
+        client.submit(&s, &c, &k, &200, &2_000_u64, &1_000_u64);
+        assert!(!client.is_valid_at(&c, &k, &1_000, &2_000));
+        assert!(client.is_valid_at(&c, &k, &2_000, &2_000));
+    }
+
+    #[test]
+    fn get_valid_gates_on_freshness() {
+        let env = make_env();
+        let client = deploy(&env);
+        let s = Address::generate(&env);
+        let c = sym(&env, "KE");
+        let k = sym(&env, "Rent");
+        env.mock_all_auths();
+
+        submit_ok(&client, &s, &c, &k, 500, 2_000);
+        assert!(client.get_valid(&c, &k, &2_000, &2_000).is_some());
+        assert!(client.get_valid(&c, &k, &2_000, &1_999).is_none());
+        assert!(client.get_valid(&c, &k, &2_000, &100_000).is_none());
+        assert!(client.get_valid(&c, &k, &9_999, &1).is_none());
+        assert!(!client.is_valid_at(&c, &k, &9_999, &1));
+    }
+
+    #[test]
+    fn fresh_history_drops_expired_and_not_yet_valid_records() {
+        let env = make_env();
+        let client = deploy(&env);
+        let s = Address::generate(&env);
+        let c = sym(&env, "NG");
+        let k = sym(&env, "Food");
+        env.mock_all_auths();
+
+        for (ts, value) in [(1_000_u64, 100_i128), (2_000, 200), (3_000, 300)] {
+            client.submit(&s, &c, &k, &value, &ts, &100_u64);
+        }
+        assert_eq!(client.get_history(&c, &k).len(), 3);
+
+        let fresh = client.get_fresh_history(&c, &k, &1_050);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh.get(0).unwrap().value, 100);
+
+        let fresh = client.get_fresh_history(&c, &k, &2_050);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh.get(0).unwrap().value, 200);
+
+        assert_eq!(client.get_fresh_history(&c, &k, &1_100).len(), 0);
+        assert_eq!(client.get_fresh_history(&c, &sym(&env, "Rent"), &1_050).len(), 0);
+    }
+
+    // ── status machine ───────────────────────────────────────────────────
+
+    #[test]
+    fn transition_table_allows_only_pending_to_a_terminal_state() {
+        use SubmissionStatus::*;
+        assert!(Pending.can_transition_to(Verified));
+        assert!(Pending.can_transition_to(Rejected));
+        assert!(!Pending.can_transition_to(Pending));
+        assert!(!Verified.can_transition_to(Rejected));
+        assert!(!Verified.can_transition_to(Pending));
+        assert!(!Rejected.can_transition_to(Verified));
+        assert!(!Rejected.can_transition_to(Pending));
+        assert!(!Pending.is_terminal());
+        assert!(Verified.is_terminal());
+        assert!(Rejected.is_terminal());
+    }
+
+    #[test]
+    fn status_discriminants_are_stable() {
+        assert_eq!(SubmissionStatus::Pending as u32, 0);
+        assert_eq!(SubmissionStatus::Verified as u32, 1);
+        assert_eq!(SubmissionStatus::Rejected as u32, 2);
+    }
+
+    #[test]
+    fn pending_transitions_to_verified_and_rejected() {
+        for target in [SubmissionStatus::Verified, SubmissionStatus::Rejected] {
+            let env = make_env();
+            let client = deploy(&env);
+            let s = Address::generate(&env);
+            let v = Address::generate(&env);
+            let c = sym(&env, "NG");
+            let k = sym(&env, "Food");
+            env.mock_all_auths();
+
+            submit_ok(&client, &s, &c, &k, 1_000, 100);
+            client.set_status(&v, &c, &k, &100, &target);
+            assert_eq!(client.get_status(&c, &k, &100), Some(target));
+        }
+    }
+
+    #[test]
+    fn terminal_states_reject_further_transitions() {
+        for terminal in [SubmissionStatus::Verified, SubmissionStatus::Rejected] {
+            for next in [
+                SubmissionStatus::Verified,
+                SubmissionStatus::Rejected,
+                SubmissionStatus::Pending,
+            ] {
+                let env = make_env();
+                let client = deploy(&env);
+                let s = Address::generate(&env);
+                let v = Address::generate(&env);
+                let c = sym(&env, "NG");
+                let k = sym(&env, "Food");
+                env.mock_all_auths();
+
+                submit_ok(&client, &s, &c, &k, 1_000, 100);
+                client.set_status(&v, &c, &k, &100, &terminal);
+                assert_eq!(
+                    client
+                        .try_set_status(&v, &c, &k, &100, &next)
+                        .unwrap_err()
+                        .unwrap(),
+                    Error::InvalidTransition,
+                    "{terminal:?} -> {next:?} must be refused"
+                );
+                assert_eq!(client.get_status(&c, &k, &100), Some(terminal));
+            }
+        }
+    }
+
+    #[test]
+    fn pending_is_not_a_valid_target() {
+        let env = make_env();
+        let client = deploy(&env);
+        let s = Address::generate(&env);
+        let v = Address::generate(&env);
+        let c = sym(&env, "NG");
+        let k = sym(&env, "Food");
+        env.mock_all_auths();
+
+        submit_ok(&client, &s, &c, &k, 1_000, 100);
+        assert_eq!(
+            client
+                .try_set_status(&v, &c, &k, &100, &SubmissionStatus::Pending)
+                .unwrap_err()
+                .unwrap(),
+            Error::InvalidTransition
+        );
+    }
+
+    #[test]
+    fn set_status_on_missing_record_is_not_found() {
+        let env = make_env();
+        let client = deploy(&env);
+        let v = Address::generate(&env);
+        env.mock_all_auths();
+
+        assert_eq!(
+            client
+                .try_set_status(
+                    &v,
+                    &sym(&env, "NG"),
+                    &sym(&env, "Food"),
+                    &999,
+                    &SubmissionStatus::Verified
+                )
+                .unwrap_err()
+                .unwrap(),
+            Error::NotFound
+        );
+    }
+
+    #[test]
+    fn status_round_trips_inside_the_record() {
+        let env = make_env();
+        let client = deploy(&env);
+        let s = Address::generate(&env);
+        let v = Address::generate(&env);
+        let c = sym(&env, "IN");
+        let k = sym(&env, "Health");
+        env.mock_all_auths();
+
+        submit_ok(&client, &s, &c, &k, 300, 75);
+        client.set_status(&v, &c, &k, &75, &SubmissionStatus::Rejected);
+
+        let after = client.get(&c, &k, &75).unwrap();
+        assert_eq!(after.status, SubmissionStatus::Rejected);
+        assert_eq!(after.value, 300);
+        assert_eq!(after.submitter, s);
+    }
+
+    #[test]
+    fn the_public_transition_view_matches_the_enforced_table() {
+        let env = make_env();
+        let client = deploy(&env);
+        let statuses = [
+            SubmissionStatus::Pending,
+            SubmissionStatus::Verified,
+            SubmissionStatus::Rejected,
+        ];
+        for from in statuses {
+            for to in statuses {
+                assert_eq!(
+                    client.can_transition(&from, &to),
+                    from.can_transition_to(to),
+                    "{from:?} -> {to:?}"
+                );
+            }
+        }
+    }
+
+    // ── history ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn history_is_empty_when_there_are_no_submissions() {
+        let env = make_env();
+        let client = deploy(&env);
+        assert_eq!(client.get_history(&sym(&env, "NG"), &sym(&env, "Food")).len(), 0);
+        assert!(client.get_latest(&sym(&env, "NG"), &sym(&env, "Food")).is_none());
+    }
+
+    #[test]
+    fn history_returns_submissions_in_insertion_order_and_scoped() {
+        let env = make_env();
+        let client = deploy(&env);
+        let s = Address::generate(&env);
+        let ng = sym(&env, "NG");
+        let ke = sym(&env, "KE");
+        let food = sym(&env, "Food");
+        env.mock_all_auths();
+
+        submit_ok(&client, &s, &ng, &food, 100, 10);
+        submit_ok(&client, &s, &ng, &food, 200, 20);
+        submit_ok(&client, &s, &ke, &food, 999, 15);
+        submit_ok(&client, &s, &ng, &food, 300, 30);
+
+        let h = client.get_history(&ng, &food);
+        assert_eq!(h.len(), 3);
+        assert_eq!(h.get(0).unwrap().value, 100);
+        assert_eq!(h.get(1).unwrap().value, 200);
+        assert_eq!(h.get(2).unwrap().value, 300);
+        assert_eq!(client.get_history(&ke, &food).len(), 1);
+    }
+
+    #[test]
+    fn history_range_filters_inclusively() {
+        let env = make_env();
+        let client = deploy(&env);
+        let s = Address::generate(&env);
+        let c = sym(&env, "NG");
+        let k = sym(&env, "Food");
+        env.mock_all_auths();
+
+        for ts in [10_u64, 20, 30, 40, 50] {
+            submit_ok(&client, &s, &c, &k, ts as i128 * 10, ts);
+        }
+        let range = client.get_history_range(&c, &k, &20, &40);
+        assert_eq!(range.len(), 3);
+        assert_eq!(range.get(0).unwrap().timestamp, 20);
+        assert_eq!(range.get(2).unwrap().timestamp, 40);
+        assert_eq!(client.get_history_range(&c, &k, &10, &10).len(), 1);
+        assert_eq!(client.get_history_range(&c, &k, &60, &70).len(), 0);
+        assert_eq!(
+            client
+                .try_get_history_range(&c, &k, &100, &50)
+                .unwrap_err()
+                .unwrap(),
+            Error::InvalidRange
+        );
+    }
+
+    #[test]
+    fn latest_is_the_most_recently_inserted_record() {
+        let env = make_env();
+        let client = deploy(&env);
+        let s = Address::generate(&env);
+        let c = sym(&env, "NG");
+        let k = sym(&env, "Food");
+        env.mock_all_auths();
+
+        submit_ok(&client, &s, &c, &k, 100, 10);
+        submit_ok(&client, &s, &c, &k, 200, 30);
+        submit_ok(&client, &s, &c, &k, 150, 20);
+        let latest = client.get_latest(&c, &k).unwrap();
+        assert_eq!(latest.timestamp, 20);
+        assert_eq!(latest.value, 150);
+    }
+
+    fn seed_submitter(env: &Env, client: &PriceVaultClient, submitter: &Address, from: u32, count: u32) {
+        let countries = ["NG", "KE", "BR"];
+        for i in from..from + count {
+            client.submit(
+                submitter,
+                &Symbol::new(env, countries[(i % 3) as usize]),
+                &Symbol::new(env, "Food"),
+                &((i as i128) + 1),
+                &((i as u64) * 10 + 10),
+                &DEFAULT_VALIDITY_WINDOW_SECS,
+            );
+        }
+    }
+
+    #[test]
+    fn submitter_history_pages_through_every_record_exactly_once() {
+        let env = make_env();
+        let client = deploy(&env);
+        let s = Address::generate(&env);
+        let other = Address::generate(&env);
+        env.mock_all_auths();
+
+        seed_submitter(&env, &client, &s, 0, 7);
+        seed_submitter(&env, &client, &other, 100, 2);
+
+        let mut seen: Vec<u64> = Vec::new(&env);
+        let mut cursor = HistoryCursor::new(0);
+        loop {
+            let page = client.get_submitter_history(&s, &cursor, &3);
+            assert!(page.submissions.len() <= 3);
+            for record in page.submissions.iter() {
+                seen.push_back(record.timestamp);
+            }
+            if !page.has_more {
+                assert_eq!(page.next_cursor.offset, 7);
+                break;
+            }
+            cursor = page.next_cursor.clone();
+        }
+        let mut expected: Vec<u64> = Vec::new(&env);
+        for i in 0..7u64 {
+            expected.push_back(i * 10 + 10);
+        }
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn submitter_history_rejects_an_out_of_range_page_size() {
+        let env = make_env();
+        let client = deploy(&env);
+        let s = Address::generate(&env);
+        for limit in [0, MAX_HISTORY_PAGE_SIZE + 1] {
+            assert_eq!(
+                client
+                    .try_get_submitter_history(&s, &HistoryCursor::new(0), &limit)
+                    .unwrap_err()
+                    .unwrap(),
+                Error::InvalidPageSize
+            );
+        }
+    }
+
+    #[test]
+    fn submitter_history_is_empty_for_an_unknown_submitter() {
+        let env = make_env();
+        let client = deploy(&env);
+        let page = client.get_submitter_history(&Address::generate(&env), &HistoryCursor::new(0), &10);
+        assert_eq!(page.submissions.len(), 0);
+        assert!(!page.has_more);
+        assert_eq!(page.next_cursor.offset, 0);
+    }
+
+    // ── admin & policy ───────────────────────────────────────────────────
+
+    #[test]
+    fn initialize_is_once_only_and_records_the_admin() {
+        let env = make_env();
+        let client = deploy(&env);
+        let admin = Address::generate(&env);
+        let other = Address::generate(&env);
+        env.mock_all_auths();
+
+        assert_eq!(client.admin(), None);
+        client.initialize(&admin);
+        assert_eq!(client.admin(), Some(admin.clone()));
+        assert_eq!(
+            client.try_initialize(&other).unwrap_err().unwrap(),
+            Error::AlreadyInitialized
+        );
+        assert_eq!(
+            client.try_configure_admin(&other).unwrap_err().unwrap(),
+            Error::AlreadyInitialized
+        );
+        assert_eq!(client.admin(), Some(admin));
+    }
+
+    #[test]
+    fn admin_can_be_handed_over() {
+        let env = make_env();
+        let (client, admin, _) = deploy_with_admin(&env);
+        let successor = Address::generate(&env);
+        client.set_admin(&admin, &successor);
+        assert_eq!(client.admin(), Some(successor));
+    }
+
+    #[test]
+    fn an_unconfigured_vault_refuses_admin_calls_but_accepts_submissions() {
+        let env = make_env();
+        let client = deploy(&env);
+        let anyone = Address::generate(&env);
+        env.mock_all_auths();
+
+        assert_eq!(client.admin(), None);
+        assert_eq!(client.max_validity_window(), None);
+        assert_eq!(
+            client
+                .try_set_category_enabled(&anyone, &sym(&env, "Food"), &false)
+                .unwrap_err()
+                .unwrap(),
+            Error::Unauthorized
+        );
+        submit_ok(&client, &anyone, &sym(&env, "NG"), &sym(&env, "Food"), 100, 10);
+        assert!(client.is_country_allowed(&sym(&env, "KE")));
+        assert!(client.is_category_allowed(&sym(&env, "Rent")));
+        assert!(client.is_submitter_authorized(&anyone, &sym(&env, "Food")));
+    }
+
+    #[test]
+    fn a_non_admin_cannot_change_configuration() {
+        let env = make_env();
+        let (client, _admin, subject) = deploy_with_admin(&env);
+        let x = Address::generate(&env);
+        let food = sym(&env, "Food");
+
+        let errs = [
+            client.try_set_country_allowlist(&x, &vec![&env, sym(&env, "NG")]).unwrap_err().unwrap(),
+            client.try_set_category_allowlist(&x, &vec![&env, food.clone()]).unwrap_err().unwrap(),
+            client.try_set_authorizations(&x, &vec![&env]).unwrap_err().unwrap(),
+            client.try_set_category_enabled(&x, &food, &false).unwrap_err().unwrap(),
+            client.try_set_submitter_allowed(&x, &subject, &false).unwrap_err().unwrap(),
+            client.try_set_max_validity_window(&x, &Some(100)).unwrap_err().unwrap(),
+        ];
+        for e in errs {
+            assert_eq!(e, Error::Unauthorized);
+        }
+        assert!(client.is_category_enabled(&food));
+        assert!(client.is_submitter_allowed(&subject));
+        assert_eq!(client.max_validity_window(), None);
+    }
+
+    #[test]
+    fn allowlists_cannot_widen_the_registry() {
+        let env = make_env();
+        let (client, admin, _) = deploy_with_admin(&env);
+
+        assert_eq!(
+            client
+                .try_set_country_allowlist(&admin, &vec![&env, sym(&env, "ZZ")])
+                .unwrap_err()
+                .unwrap(),
+            Error::InvalidCountry
+        );
+        assert_eq!(
+            client
+                .try_set_category_allowlist(&admin, &vec![&env, sym(&env, "Weapons")])
+                .unwrap_err()
+                .unwrap(),
+            Error::InvalidCategory
+        );
+        assert_eq!(
+            client
+                .try_set_authorizations(
+                    &admin,
+                    &vec![
+                        &env,
+                        Authorization {
+                            submitter: Address::generate(&env),
+                            categories: vec![&env, sym(&env, "Weapons")],
+                        },
+                    ],
+                )
+                .unwrap_err()
+                .unwrap(),
+            Error::InvalidCategory
+        );
+    }
+
+    #[test]
+    fn allowlists_narrow_submissions_and_empty_clears_them() {
+        let env = make_env();
+        let (client, admin, s) = deploy_with_admin(&env);
+        let food = sym(&env, "Food");
+        let rent = sym(&env, "Rent");
+        let w = DEFAULT_VALIDITY_WINDOW_SECS;
+
+        client.set_country_allowlist(&admin, &vec![&env, sym(&env, "NG")]);
+        client.set_category_allowlist(&admin, &vec![&env, food.clone()]);
+        submit_ok(&client, &s, &sym(&env, "NG"), &food, 100, 10);
+        assert_eq!(
+            submit_err(&client, &s, &sym(&env, "KE"), &food, 100, 10, w),
+            Error::CountryNotAllowed
+        );
+        assert_eq!(
+            submit_err(&client, &s, &sym(&env, "NG"), &rent, 100, 10, w),
+            Error::CategoryNotAllowed
+        );
+
+        client.set_country_allowlist(&admin, &vec![&env]);
+        client.set_category_allowlist(&admin, &vec![&env]);
+        submit_ok(&client, &s, &sym(&env, "KE"), &rent, 100, 10);
+    }
+
+    #[test]
+    fn a_submitter_may_be_confined_to_specific_categories() {
+        let env = make_env();
+        let (client, admin, baker) = deploy_with_admin(&env);
+        let stranger = Address::generate(&env);
+        let ng = sym(&env, "NG");
+        let w = DEFAULT_VALIDITY_WINDOW_SECS;
+
+        client.set_authorizations(
+            &admin,
+            &vec![
+                &env,
+                Authorization {
+                    submitter: baker.clone(),
+                    categories: vec![&env, sym(&env, "Food"), sym(&env, "Rent")],
+                },
+            ],
+        );
+        submit_ok(&client, &baker, &ng, &sym(&env, "Food"), 100, 10);
+        assert_eq!(
+            submit_err(&client, &baker, &ng, &sym(&env, "Utilities"), 100, 10, w),
+            Error::SubmitterNotAllowed
+        );
+        assert_eq!(
+            submit_err(&client, &stranger, &ng, &sym(&env, "Food"), 100, 11, w),
+            Error::SubmitterNotAllowed
+        );
+        assert!(client.is_submitter_authorized(&baker, &sym(&env, "Rent")));
+        assert!(!client.is_submitter_authorized(&baker, &sym(&env, "Utilities")));
+    }
+
+    #[test]
+    fn disabled_category_denied_submitter_and_window_cap_are_enforced() {
+        let env = make_env();
+        let (client, admin, bob) = deploy_with_admin(&env);
+        let alice = Address::generate(&env);
+        let ng = sym(&env, "NG");
+        let food = sym(&env, "Food");
+        let rent = sym(&env, "Rent");
+        let w = DEFAULT_VALIDITY_WINDOW_SECS;
+
+        client.set_category_enabled(&admin, &food, &false);
+        client.set_submitter_allowed(&admin, &alice, &false);
+        client.set_max_validity_window(&admin, &Some(3_600));
+
+        assert_eq!(submit_err(&client, &bob, &ng, &food, 100, 1_000, 3_600), Error::CategoryDisabled);
+        assert_eq!(submit_err(&client, &alice, &ng, &rent, 100, 1_000, 3_600), Error::SubmitterNotAllowed);
+        assert_eq!(submit_err(&client, &bob, &ng, &rent, 100, 1_000, 3_601), Error::WindowTooLong);
+        client.submit(&bob, &ng, &rent, &100, &1_000_u64, &3_600_u64);
+
+        client.set_category_enabled(&admin, &food, &true);
+        client.set_max_validity_window(&admin, &None);
+        client.submit(&bob, &ng, &food, &100, &1_000_u64, &w);
+    }
+
+    #[test]
+    fn every_policy_change_publishes_an_event() {
+        let env = make_env();
+        let (client, admin, subject) = deploy_with_admin(&env);
+        let category = sym(&env, "Food");
+
+        let mut count = 0;
+        client.set_max_validity_window(&admin, &Some(3_600));
+        count += env.events().all().events().len();
+        client.set_max_validity_window(&admin, &None);
+        count += env.events().all().events().len();
+        client.set_category_enabled(&admin, &category, &false);
+        count += env.events().all().events().len();
+        client.set_submitter_allowed(&admin, &subject, &false);
+        count += env.events().all().events().len();
+        assert_eq!(count, 4);
+    }
+
+    // ── pure helpers & constants ─────────────────────────────────────────
+
+    #[test]
+    fn safe_arithmetic_entry_points() {
+        let env = make_env();
+        let client = deploy(&env);
+        assert_eq!(client.safe_add(&10, &20), 30);
+        assert_eq!(client.safe_mul(&6, &7), 42);
+        assert_eq!(
+            client.try_safe_add(&i128::MAX, &1).unwrap_err().unwrap(),
+            Error::ArithmeticOverflow
+        );
+        assert_eq!(
+            client.try_safe_mul(&i128::MAX, &2).unwrap_err().unwrap(),
+            Error::ArithmeticOverflowMul
+        );
+    }
+
+    #[test]
+    fn validate_submit_payload_commits_no_state() {
+        let env = make_env();
+        let client = deploy(&env);
+        client.validate_submit_payload(&sym(&env, "KE"), &sym(&env, "Rent"), &500, &50);
+        assert_eq!(
+            client
+                .try_validate_submit_payload(&sym(&env, "KE"), &sym(&env, "Rent"), &-1, &50)
+                .unwrap_err()
+                .unwrap(),
+            Error::NegativeNotAllowed
+        );
+        assert!(client.get(&sym(&env, "KE"), &sym(&env, "Rent"), &50).is_none());
+    }
+
+    #[test]
+    fn documented_constants_hold() {
+        assert_eq!(DEFAULT_VALIDITY_WINDOW_SECS, 86_400);
+        assert_eq!(SCHEMA_VERSION, 1);
+        assert_eq!(registry::VERSION, 1);
     }
 }

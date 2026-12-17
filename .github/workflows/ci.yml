@@ -5,62 +5,40 @@ on:
     branches: [main, develop]
   pull_request:
 
-env:
-  TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
-  TURBO_TEAM: ${{ secrets.TURBO_TEAM }}
-
 jobs:
-  test:
-    name: Test — ${{ matrix.package }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - package: web
-            os: ubuntu-latest
-            working_directory: packages/web
-            test_command: pnpm test --filter=web -- --ci --coverage
-          - package: mobile
-            os: ubuntu-latest
-            working_directory: packages/mobile
-            test_command: pnpm test --filter=mobile -- --ci --coverage
-
+  backend:
+    name: Backend build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Backend
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 2 # needed for Turbo affected detection
+      - uses: actions/checkout@v4
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: pnpm
+          cache: npm
+          cache-dependency-path: Backend/package-lock.json
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: npm ci
 
-      - name: Restore Turbo cache
-        uses: actions/cache@v4
+      - name: Build
+        run: npm run build
+
+  contract:
+    name: Contract build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Contract
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          path: .turbo
-          key: turbo-${{ matrix.package }}-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            turbo-${{ matrix.package }}-${{ runner.os }}-
+          targets: wasm32v1-none
 
-      - name: Run tests (${{ matrix.package }})
-        run: ${{ matrix.test_command }}
-
-      - name: Upload coverage
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-${{ matrix.package }}
-          path: ${{ matrix.working_directory }}/coverage
-          retention-days: 14
+      - name: Build
+        run: cargo build --release --locked --target wasm32v1-none
