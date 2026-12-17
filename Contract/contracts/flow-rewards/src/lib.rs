@@ -252,6 +252,54 @@ impl FlowRewards {
         Ok(())
     }
 
+    pub fn preview_grant_batch(
+        env: Env,
+        entries: Vec<(Address, Symbol, Address, i128, u64)>,
+    ) -> Result<bool, Error> {
+        if entries.is_empty() || entries.len() > MAX_BATCH {
+            return Err(Error::InvalidBatchSize);
+        }
+        let mut seen: Map<u64, bool> = Map::new(&env);
+        let mut simulated_ids = grant_ids(&env);
+        let mut last: Option<u64> = env.storage().instance().get(&DataKey::LastGrantId);
+
+        for (_, role, asset, amount, grant_id) in entries.iter() {
+            if amount <= 0 { return Err(Error::InvalidAmount); }
+            if !Self::is_supported_role(&role) { return Err(Error::UnsupportedRole); }
+            if seen.get(grant_id).unwrap_or(false) || grant_id_processed(&env, grant_id) {
+                return Err(Error::DuplicateGrant);
+            }
+            seen.set(grant_id, true);
+
+            match last {
+                Some(last_id) => {
+                    let next = last_id.checked_add(1).ok_or(Error::GrantIdNotSequential)?;
+                    if grant_id != next { return Err(Error::GrantIdNotSequential); }
+                    last = Some(grant_id);
+                }
+                None => { last = Some(grant_id); }
+            }
+
+            if simulated_ids.len() >= MAX_GRANT_HISTORY {
+                let mut has_settled = false;
+                for existing in simulated_ids.iter() {
+                    if let Some(record) = env.storage().persistent().get::<_, GrantRecord>(&DataKey::GrantRecord(existing)) {
+                        if record.claimed.checked_add(record.revoked).unwrap_or(i128::MAX) == record.amount {
+                            has_settled = true;
+                            break;
+                        }
+                    }
+                }
+                if !has_settled { return Err(Error::HistoryFull); }
+            }
+
+            let available = treasury(&env).get(asset.clone()).unwrap_or(0);
+            if amount > available { return Err(Error::InsufficientTreasury); }
+            simulated_ids.push_back(grant_id);
+        }
+        Ok(true)
+    }
+
     /// Pause new reward grants. Existing balances and totals are unchanged.
     pub fn pause_grants(env: Env, admin: Address) -> Result<(), Error> {
         admin.require_auth();
