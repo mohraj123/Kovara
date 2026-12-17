@@ -112,6 +112,52 @@ function readExactTableCounts(databaseUrl, tables) {
     });
 }
 
+/**
+ * Load the externally supplied backup encryption key, if encryption is enabled.
+ *
+ * `BACKUP_ENCRYPTION_KEY` is read directly, while
+ * `BACKUP_ENCRYPTION_KEY_FILE` points at a file that holds the key (useful with
+ * mounted secrets). Setting both is rejected so there is no ambiguity about
+ * which key protects a backup.
+ */
+function loadEncryptionKey(env = process.env) {
+  const keyFile = env.BACKUP_ENCRYPTION_KEY_FILE;
+  const inlineKey = env.BACKUP_ENCRYPTION_KEY;
+
+  if (keyFile && inlineKey) {
+    console.error(
+      "Set only one of BACKUP_ENCRYPTION_KEY or BACKUP_ENCRYPTION_KEY_FILE"
+    );
+    process.exit(1);
+  }
+
+  if (keyFile) {
+    let contents;
+    try {
+      contents = fs.readFileSync(keyFile, "utf8").trim();
+    } catch (err) {
+      console.error(`could not read BACKUP_ENCRYPTION_KEY_FILE: ${err.message}`);
+      process.exit(1);
+    }
+    if (!contents) {
+      console.error("BACKUP_ENCRYPTION_KEY_FILE is empty");
+      process.exit(1);
+    }
+    return contents;
+  }
+
+  if (inlineKey !== undefined) {
+    const trimmed = inlineKey.trim();
+    if (!trimmed) {
+      console.error("BACKUP_ENCRYPTION_KEY is set but empty");
+      process.exit(1);
+    }
+    return trimmed;
+  }
+
+  return null;
+}
+
 /** Write a manifest beside its dump. */
 function writeManifest(manifestPath, manifest) {
   fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
@@ -139,6 +185,7 @@ module.exports = {
   run,
   readTableCounts,
   readExactTableCounts,
+  loadEncryptionKey,
   writeManifest,
   readManifest,
 };
