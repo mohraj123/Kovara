@@ -301,28 +301,26 @@ components:
       type: object
       required: [address, activities, limit, offset, total, hasMore]
       properties:
-        address:
-          type: string
+        address: { type: string }
         activities:
           type: array
           items:
             type: object
-            required: [id, kind, occurredAt, submissionId, details]
+            required: [id, kind, occurredAt, details]
             properties:
               id: { type: string }
-              kind: { type: string, enum: [submission, vote] }
+              kind: { type: string, enum: [submission, vote, tip, like] }
               occurredAt: { type: string, format: date-time }
-              submissionId: { type: string }
-              details: { type: object, additionalProperties: { type: string } }
+              submissionId: { type: string, description: Present for submission and vote. }
+              postId: { type: string, description: Present for tip and like. }
+              details:
+                type: object
+                additionalProperties: { type: string }
         limit: { type: integer }
         offset: { type: integer }
         total: { type: integer }
         hasMore: { type: boolean }
-          description: Minimum number of admin signatures required for withdrawal.
-        created_ledger:
-          type: integer
-        updated_ledger:
-          type: integer
+        nextCursor: { type: string, description: Present only when hasMore is true. }
 
     Error:
       type: object

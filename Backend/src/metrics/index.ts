@@ -22,7 +22,12 @@ export {
 
 export {
   HTTP_METRIC_DEFINITIONS,
+  UNMATCHED_ROUTE,
+  OTHER_METHOD,
+  UNKNOWN_STATUS,
   normalizeRoute,
+  normalizeMethod,
+  normalizeStatus,
   createMetricsMiddleware,
   refreshProcessMetrics,
   type MetricsMiddlewareOptions,

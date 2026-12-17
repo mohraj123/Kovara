@@ -1232,5 +1232,28 @@ describe("OpenAPI drift check", () => {
 
   it("reports a documented route that is not mounted", () => {
     expect(findDrift("paths:\n  /ghost/{id}:\n", 'apiRouter.use("/posts", r)')).toEqual(["ghost"]);
+describe("OpenAPI matches a representative activity response", () => {
+  const { readFileSync } = require("node:fs");
+  const { join } = require("node:path");
+
+  it("documents every field and kind the API returns", () => {
+    const spec: string = readFileSync(join(__dirname, "../../../openapi.yaml"), "utf8");
+    const schema = spec.slice(spec.indexOf("    ActivityPage:"), spec.indexOf("    Error:"));
+    const response = {
+      address: "G",
+      activities: [
+        { id: "a", kind: "tip", occurredAt: "t", postId: "1", submissionId: "s", details: {} },
+      ],
+      limit: 1,
+      offset: 0,
+      total: 1,
+      hasMore: false,
+      nextCursor: "c",
+    };
+
+    for (const key of [...Object.keys(response), ...Object.keys(response.activities[0])]) {
+      expect(schema).toContain(`${key}:`);
+    }
+    expect(schema).toContain("enum: [submission, vote, tip, like]");
   });
 });
