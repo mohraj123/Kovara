@@ -34,6 +34,22 @@ fn governance_and_threshold_updates_emit_events() {
 }
 
 #[test]
+fn initialization_and_min_stake_updates_emit_events() {
+    let env = Env::default();
+    let id = env.register_contract(None, SentinelPool);
+    let client = SentinelPoolClient::new(&env, &id);
+    let admin = Address::generate(&env);
+    let governance = Address::generate(&env);
+    env.mock_all_auths();
+
+    client.initialize(&admin, &governance, &100, &10, &2);
+    assert_eq!(env.events().all().events().len(), 1);
+
+    client.set_min_stake(&admin, &200);
+    assert_eq!(env.events().all().events().len(), 2);
+}
+
+#[test]
 fn refused_calls_emit_nothing() {
     let env = Env::default();
     let id = env.register_contract(None, SentinelPool);

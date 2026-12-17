@@ -216,6 +216,18 @@ pub struct SlashRecord {
 
 #[contractevent]
 #[derive(Clone)]
+pub struct InitializedEvent {
+    #[topic]
+    pub admin: Address,
+    #[topic]
+    pub governance: Address,
+    pub min_stake: i128,
+    pub lock_period: u64,
+    pub threshold: u32,
+}
+
+#[contractevent]
+#[derive(Clone)]
 pub struct StakedEvent {
     #[topic]
     pub sentinel: Address,
@@ -246,6 +258,14 @@ pub struct ThresholdUpdatedEvent {
     #[topic]
     pub actor: Address,
     pub threshold: u32,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct MinStakeUpdatedEvent {
+    #[topic]
+    pub actor: Address,
+    pub min_stake: i128,
 }
 
 /// Emitted when the admin schedules a timelocked threshold update.
@@ -534,6 +554,15 @@ impl SentinelPool {
         env.storage()
             .instance()
             .set(&DataKey::SlashProofs, &Map::<String, SlashRecord>::new(&env));
+
+        InitializedEvent {
+            admin,
+            governance,
+            min_stake,
+            lock_period,
+            threshold,
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -874,6 +903,12 @@ impl SentinelPool {
         }
 
         env.storage().instance().set(&DataKey::MinStake, &min_stake);
+        MinStakeUpdatedEvent {
+            actor: admin,
+            min_stake,
+        }
+        .publish(&env);
+
         Ok(())
     }
 
