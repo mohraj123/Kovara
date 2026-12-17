@@ -42,3 +42,17 @@ jobs:
 
       - name: Build
         run: cargo build --release --locked --target wasm32v1-none
+
+  contract-resource-cost:
+    name: Bounded-call resource regression tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Contract
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Enforce CPU and memory budgets
+        run: make test-resource-cost
