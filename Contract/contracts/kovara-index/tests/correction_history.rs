@@ -7,8 +7,7 @@
 
 use kovara_index::{
     Error, KovaraIndex, KovaraIndexClient, CORRECTION_REASON_MAX_LEN, CORRECTION_REASON_MIN_LEN,
-    KVI_MAX, KVI_MIN,
-};
+    KVI_MAX, KVI_MIN, MAX_DATE_RANGE_SPAN};
 use soroban_sdk::{testutils::Address as _, Address, Env, String, Symbol};
 
 struct Setup<'a> {
@@ -233,4 +232,45 @@ fn revision_pages_are_stable_as_history_grows() {
         .get_revision_page(&s.country, &1, &5, &2)
         .revisions
         .is_empty());
+}
+
+// ── CT-33: bounded date-range index query ──────────────────────────────────
+
+#[test]
+fn date_range_query_returns_values_and_zeros_for_missing_dates() {
+    let s = setup();
+    // setup already published date 1 = 1000; publish another day with a fresh updater addr
+    let updater = Address::generate(&s.env);
+    s.client.set_daily_index(&updater, &s.country, &3, &3_000);
+
+    let page = s.client.get_daily_index_range(&s.country, &1, &3);
+    assert_eq!(page.len(), 3);
+    assert_eq!(page.get(0).unwrap(), 1_000);
+    assert_eq!(page.get(1).unwrap(), 0); // missing date → deterministic 0
+    assert_eq!(page.get(2).unwrap(), 3_000);
+}
+
+#[test]
+fn date_range_rejects_inverted_and_oversized_spans() {
+    let s = setup();
+    assert_eq!(
+        s.client.try_get_daily_index_range(&s.country, &5, &1),
+        Err(Ok(Error::InvalidDateRange))
+    );
+    assert_eq!(
+        s.client.try_get_daily_index_range(&s.country, &1, &(1 + MAX_DATE_RANGE_SPAN)),
+        Err(Ok(Error::InvalidDateRange))
+    );
+    assert_eq!(
+        s.client.try_get_daily_index_range(&s.country, &0, &1),
+        Err(Ok(Error::InvalidDate))
+    );
+}
+
+#[test]
+fn date_range_unsupported_country_is_empty() {
+    let s = setup();
+    let bad = Symbol::new(&s.env, "ZZ");
+    let page = s.client.get_daily_index_range(&bad, &1, &3);
+    assert_eq!(page.len(), 0);
 }

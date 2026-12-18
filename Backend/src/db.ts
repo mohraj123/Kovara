@@ -332,6 +332,10 @@ export interface Database {
   // Posts
   insertPost(post: Post): Promise<void>;
   markPostDeleted(post_id: bigint, deleted_ledger: number, deleted_at?: Date): Promise<void>;
+  listPostEdits(post_id: bigint, filters: { limit: number; offset: number }): Promise<{
+    edits: Array<{ post_id: bigint; ledger: number; author: string; content: string; edited_at: Date }>;
+    total: number;
+  }>;
   incrementPostLikeCount(post_id: bigint): Promise<void>;
   addPostTipTotal(post_id: bigint, net_amount: bigint): Promise<void>;
   getPost(post_id: bigint): Promise<Post | null>;
@@ -669,6 +673,32 @@ export class PostgresDatabase implements Database {
     );
     await this.bumpSharedEpoch();
     this.postCache.delete(post_id.toString());
+  }
+
+  async listPostEdits(post_id: bigint, filters: { limit: number; offset: number }) {
+    const { limit, offset } = filters;
+    const countResult = await this.pool.query(
+      `SELECT COUNT(*)::int AS total FROM post_edits WHERE post_id = $1`,
+      [post_id.toString()]
+    );
+    const result = await this.pool.query(
+      `SELECT post_id, ledger, author, content, edited_at
+       FROM post_edits
+       WHERE post_id = $1
+       ORDER BY ledger DESC
+       LIMIT $2 OFFSET $3`,
+      [post_id.toString(), limit, offset]
+    );
+    return {
+      edits: result.rows.map((row) => ({
+        post_id: this.toBigInt(row.post_id),
+        ledger: Number(row.ledger),
+        author: String(row.author),
+        content: String(row.content),
+        edited_at: row.edited_at instanceof Date ? row.edited_at : new Date(String(row.edited_at)),
+      })),
+      total: Number(countResult.rows[0]?.total ?? 0),
+    };
   }
 
   async incrementPostLikeCount(post_id: bigint): Promise<void> {

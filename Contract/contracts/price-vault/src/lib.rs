@@ -109,6 +109,8 @@ pub const MAX_CONSISTENCY_PAGE_SIZE: u32 = 50;
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Error {
+    /// Asset not on the coordinated allowlist (CT-40).
+    AssetNotAllowed = 91,
     /// `valid_from` is zero.
     InvalidTimestamp = 1,
     /// `validity_window_secs` is zero, or `valid_from + window` overflows.
@@ -673,7 +675,9 @@ pub enum DataKey {
     /// Submission count and window start for a country.
     CountryWindowCount(Symbol),
     /// Category metadata version.
-    CategoryVersion(Symbol),
+    CategoryVersion(Symbol),    /// Cross-contract coordinated asset allowlist (CT-40).
+    AssetAllowlist,
+
 }
 
 // ── Domain types ─────────────────────────────────────────────────────────────
@@ -2020,7 +2024,50 @@ impl PriceVault {
     /// # Errors
     /// * [`Error::Unauthorized`] — caller is not the admin.
     /// * [`Error::InvalidCountry`] — an entry is not a registry identifier.
-    pub fn set_country_allowlist(
+    
+    // ── Cross-contract asset allowlist (CT-40) ─────────────────────────────
+    //
+    // Shared configuration contract with `flow-rewards`: both contracts treat
+    // an empty allowlist as unrestricted and reject unknown assets with
+    // `Error::AssetNotAllowed` before mutating price/reward state.
+
+    pub fn set_asset_allowlist(env: Env, admin: Address, assets: Vec<Address>) -> Result<(), Error> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::AssetAllowlist, &assets);
+        env.events().publish((soroban_sdk::symbol_short!("asset_al"),), assets.len());
+        Ok(())
+    }
+
+    pub fn get_asset_allowlist(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::AssetAllowlist)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    pub fn is_asset_allowed(env: Env, asset: Address) -> bool {
+        let list = Self::get_asset_allowlist(env.clone());
+        if list.is_empty() {
+            return true;
+        }
+        for i in 0..list.len() {
+            if list.get(i).unwrap() == asset {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn require_asset_allowed(env: &Env, asset: &Address) -> Result<(), Error> {
+        if Self::is_asset_allowed(env.clone(), asset.clone()) {
+            Ok(())
+        } else {
+            Err(Error::AssetNotAllowed)
+        }
+    }
+
+pub fn set_country_allowlist(
         env: Env,
         admin: Address,
         countries: Vec<Symbol>,

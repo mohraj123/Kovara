@@ -151,7 +151,7 @@ pub enum DataKey {
     ExitCooldown,
     /// `sentinel` -> stake reserved for the active round (CT-14).
     ActiveRoundStakes,
-    /// Nominated successor awaiting explicit acceptance.
+    /// Nominee for two-step admin transfer (CT-42).
     PendingAdmin,
 }
 
@@ -218,6 +218,18 @@ pub struct SlashRecord {
 
 #[contractevent]
 #[derive(Clone)]
+pub struct InitializedEvent {
+    #[topic]
+    pub admin: Address,
+    #[topic]
+    pub governance: Address,
+    pub min_stake: i128,
+    pub lock_period: u64,
+    pub threshold: u32,
+}
+
+#[contractevent]
+#[derive(Clone)]
 pub struct StakedEvent {
     #[topic]
     pub sentinel: Address,
@@ -234,6 +246,14 @@ pub struct WithdrawnEvent {
     pub remaining: i128,
 }
 
+/// A governance threshold update scheduled for future activation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingThresholdUpdate {
+    pub threshold: u32,
+    pub activate_at: u64,
+}
+
 #[contractevent]
 #[derive(Clone)]
 pub struct ThresholdUpdatedEvent {
@@ -242,23 +262,22 @@ pub struct ThresholdUpdatedEvent {
     pub threshold: u32,
 }
 
-/// Emitted when the current admin nominates a successor (SP-009).
-/// The nominated address has no admin powers until it accepts.
 #[contractevent]
 #[derive(Clone)]
-pub struct AdminTransferProposedEvent {
+pub struct MinStakeUpdatedEvent {
     #[topic]
-    pub current_admin: Address,
-    pub new_admin: Address,
+    pub actor: Address,
+    pub min_stake: i128,
 }
 
-/// Emitted only after the nominated admin accepts the transfer (SP-009).
+/// Emitted when the admin schedules a timelocked threshold update.
 #[contractevent]
 #[derive(Clone)]
-pub struct AdminTransferredEvent {
+pub struct ThresholdUpdateScheduledEvent {
     #[topic]
-    pub previous_admin: Address,
-    pub new_admin: Address,
+    pub actor: Address,
+    pub threshold: u32,
+    pub activate_at: u64,
 }
 
 /// Emitted when a slash is applied.
@@ -478,6 +497,15 @@ impl SentinelPool {
             .instance()
             .set(&DataKey::SlashProofs, &Map::<String, SlashRecord>::new(&env));
 
+        InitializedEvent {
+            admin,
+            governance,
+            min_stake,
+            lock_period,
+            threshold,
+        }
+        .publish(&env);
+
         Ok(())
     }
 
@@ -528,6 +556,46 @@ impl SentinelPool {
     ///
     /// # Errors
     /// * [`Error::Unauthorized`] — `admin` is not the configured admin.
+
+    /// Nominate a new admin without transferring control yet (CT-42).
+    pub fn propose_admin(env: Env, admin: Address, nominee: Address) -> Result<(), Error> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::PendingAdmin, &nominee);
+        env.events().publish(
+            (soroban_sdk::symbol_short!("adm_prop"),),
+            (admin, nominee),
+        );
+        Ok(())
+    }
+
+    /// Alias for [`Self::propose_admin`] (CT-42).
+    pub fn transfer_admin(env: Env, admin: Address, nominee: Address) -> Result<(), Error> {
+        Self::propose_admin(env, admin, nominee)
+    }
+
+    /// Nominee accepts admin control. Requires the nominee's signature.
+    pub fn accept_admin(env: Env, nominee: Address) -> Result<(), Error> {
+        let pending: Option<Address> = env.storage().instance().get(&DataKey::PendingAdmin);
+        match pending {
+            Some(p) if p == nominee => {}
+            _ => return Err(Error::Unauthorized),
+        }
+        nominee.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &nominee);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.events().publish(
+            (soroban_sdk::symbol_short!("adm_acc"),),
+            nominee,
+        );
+        Ok(())
+    }
+
+    /// The pending admin nominee, if any.
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
     pub fn set_governance(env: Env, admin: Address, governance: Address) -> Result<(), Error> {
         admin.require_auth();
         Self::require_admin(&env, &admin)?;
@@ -702,6 +770,73 @@ impl SentinelPool {
         Ok(())
     }
 
+    /// Schedule a governance threshold update to be activated at or after `activate_at`.
+    pub fn schedule_threshold_update(
+        env: Env,
+        admin: Address,
+        threshold: u32,
+        activate_at: u64,
+    ) -> Result<(), Error> {
+        if threshold == 0 {
+            return Err(Error::InvalidThreshold);
+        }
+
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+
+        let pending = PendingThresholdUpdate {
+            threshold,
+            activate_at,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingThreshold, &pending);
+
+        ThresholdUpdateScheduledEvent {
+            actor: admin,
+            threshold,
+            activate_at,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Return the currently scheduled threshold update, if any.
+    pub fn pending_threshold_update(env: Env) -> Option<PendingThresholdUpdate> {
+        env.storage().instance().get(&DataKey::PendingThreshold)
+    }
+
+    /// Activate a previously scheduled threshold update once its activation ledger is reached.
+    pub fn activate_threshold_update(env: Env, admin: Address) -> Result<(), Error> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+
+        let pending: PendingThresholdUpdate = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingThreshold)
+            .ok_or(Error::ThresholdUpdateNotPending)?;
+
+        let now = u64::from(env.ledger().sequence());
+        if now < pending.activate_at {
+            return Err(Error::ThresholdActivationTooEarly);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::Threshold, &pending.threshold);
+        env.storage().instance().remove(&DataKey::PendingThreshold);
+
+        ThresholdUpdatedEvent {
+            actor: admin,
+            threshold: pending.threshold,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
     pub fn set_min_stake(env: Env, admin: Address, min_stake: i128) -> Result<(), Error> {
         if min_stake <= 0 {
             return Err(Error::InvalidStake);
@@ -720,6 +855,12 @@ impl SentinelPool {
         }
 
         env.storage().instance().set(&DataKey::MinStake, &min_stake);
+        MinStakeUpdatedEvent {
+            actor: admin,
+            min_stake,
+        }
+        .publish(&env);
+
         Ok(())
     }
 

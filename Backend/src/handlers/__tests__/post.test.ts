@@ -6,10 +6,12 @@ import { Pool } from "pg";
 import {
   handlePostCreated,
   handlePostDeleted,
+  handlePostRestored,
   validatePostId,
   MAX_POST_ID,
   createMockPostCreatedEvent,
   createMockPostDeletedEvent,
+  createMockPostRestoredEvent,
 } from "../post";
 
 // Mock pg Pool
@@ -127,6 +129,53 @@ describe("Post Event Handlers", () => {
       // server time, so the soft-delete reflects when the on-chain event
       // happened (not when the indexer saw it).
       expect(mockQuery.mock.calls[0][1][0]).toBe(fixedDate);
+    });
+  });
+
+  describe("handlePostRestored", () => {
+    it("clears the soft-delete marker for a deleted post", async () => {
+      const { event, context } = createMockPostRestoredEvent(1n, "GTEST123");
+      mockQuery.mockResolvedValueOnce({ rowCount: 1 });
+
+      await handlePostRestored(mockPool, event, context);
+
+      expect(mockQuery).toHaveBeenCalledWith(
+        expect.stringContaining("SET deleted_at = NULL"),
+        ["1", "GTEST123"]
+      );
+    });
+
+    it("is idempotent when the post is already restored", async () => {
+      const { event, context } = createMockPostRestoredEvent(1n, "GTEST123");
+      mockQuery.mockResolvedValueOnce({ rowCount: 0 });
+
+      await expect(handlePostRestored(mockPool, event, context)).resolves.toBeUndefined();
+      expect(mockQuery).toHaveBeenCalledWith(
+        expect.stringContaining("deleted_at IS NOT NULL"),
+        ["1", "GTEST123"]
+      );
+    });
+
+    it("covers repeated deliveries without restoring twice", async () => {
+      const { event, context } = createMockPostRestoredEvent(7n, "GTEST123");
+      mockQuery
+        .mockResolvedValueOnce({ rowCount: 1 })
+        .mockResolvedValueOnce({ rowCount: 0 })
+        .mockResolvedValueOnce({ rowCount: 0 });
+
+      await handlePostRestored(mockPool, event, context);
+      await handlePostRestored(mockPool, event, context);
+      await handlePostRestored(mockPool, event, context);
+
+      expect(mockQuery).toHaveBeenCalledTimes(3);
+    });
+
+    it("never touches the database for a malformed post_id", async () => {
+      const { event, context } = createMockPostRestoredEvent(1n);
+      await expect(
+        handlePostRestored(mockPool, { ...event, post_id: 0n }, context)
+      ).rejects.toThrow(/Invalid post post_id/);
+      expect(mockQuery).not.toHaveBeenCalled();
     });
   });
 });
