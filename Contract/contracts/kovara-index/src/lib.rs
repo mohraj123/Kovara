@@ -127,6 +127,12 @@ pub const CORRECTION_REASON_MAX_LEN: u32 = 256;
 /// Delay, in ledger-timestamp seconds, between an updater rotation being
 /// nominated and the nominee being allowed to accept it (CT-35). Until a valid
 /// acceptance the active updater keeps publishing and the nominee cannot.
+/// Minimum delay between nominating a new correction authority and acceptance (CT-37).
+pub const CORRECTION_AUTHORITY_ROTATION_DELAY: u64 = 86_400;
+
+/// Inclusive upper bound on the number of dates returned by a range query (CT-33).
+pub const MAX_DATE_RANGE_SPAN: u64 = 366;
+
 pub const UPDATER_ROTATION_DELAY: u64 = 86_400; // 24 hours
 
 /// Fixed-point scale for component weights, in basis points (CT-31). The
@@ -213,7 +219,15 @@ pub enum Error {
     InvalidConfidence = 35,
     /// A publication claims zero contributing sources.
     InvalidSourceCount = 36,
+    /// No correction-authority rotation is pending (CT-37).
+    NoPendingAuthorityRotation = 37,
+    /// The nominee tried to accept the correction-authority transfer too early (CT-37).
+    AuthorityRotationDelayNotElapsed = 38,
+    /// `from_date > to_date`, or the span exceeds [`MAX_DATE_RANGE_SPAN`] (CT-33).
+    InvalidDateRange = 39,
 }
+
+
 
 /// A nominated updater rotation waiting for acceptance (CT-35).
 #[contracttype]
@@ -221,6 +235,16 @@ pub enum Error {
 pub struct PendingUpdater {
     /// The address that may accept the rotation.
     pub updater: Address,
+    /// Earliest ledger timestamp at which the nominee may accept.
+    pub effective_at: u64,
+}
+
+/// A nominated correction-authority transfer waiting for acceptance (CT-37).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingCorrectionAuthority {
+    /// The address that may accept the transfer.
+    pub authority: Address,
     /// Earliest ledger timestamp at which the nominee may accept.
     pub effective_at: u64,
 }
@@ -277,6 +301,8 @@ pub enum DataKey {
     Revision(Symbol, u64, u32),
     /// A nominated updater rotation awaiting acceptance.
     PendingUpdater,
+    /// A nominated correction-authority transfer awaiting acceptance (CT-37).
+    PendingCorrectionAuthority,
     /// `(country, date)` → confidence metadata from the initial publication.
     DailyMetadata(Symbol, u64),
     SourceCommitment(Symbol, u64),
@@ -358,6 +384,51 @@ impl KovaraIndex {
             .persistent()
             .get(&DataKey::DailyIndex(country, date))
     }
+
+    /// Bounded date-range daily-index query (CT-33).
+    ///
+    /// Returns one entry per calendar day in the closed interval
+    /// `[from_date, to_date]`. Missing publications are represented as `0`
+    /// (deterministic: never omitted, never panic). Unsupported countries
+    /// yield an empty vector.
+    ///
+    /// # Limits
+    /// * `from_date == 0` or `to_date == 0` → [`Error::InvalidDate`].
+    /// * `from_date > to_date` → [`Error::InvalidDateRange`].
+    /// * `to_date - from_date + 1 > MAX_DATE_RANGE_SPAN` → [`Error::InvalidDateRange`].
+    pub fn get_daily_index_range(
+        env: Env,
+        country: Symbol,
+        from_date: u64,
+        to_date: u64,
+    ) -> Result<Vec<i128>, Error> {
+        if from_date == 0 || to_date == 0 {
+            return Err(Error::InvalidDate);
+        }
+        if from_date > to_date {
+            return Err(Error::InvalidDateRange);
+        }
+        let span = to_date - from_date + 1;
+        if span > MAX_DATE_RANGE_SPAN {
+            return Err(Error::InvalidDateRange);
+        }
+        if !registry::is_supported_country(&env, &country) {
+            return Ok(Vec::new(&env));
+        }
+        let mut out = Vec::new(&env);
+        let mut d = from_date;
+        while d <= to_date {
+            let v = env
+                .storage()
+                .persistent()
+                .get(&DataKey::DailyIndex(country.clone(), d))
+                .unwrap_or(0i128);
+            out.push_back(v);
+            d = d.saturating_add(1);
+        }
+        Ok(out)
+    }
+
 
     /// # Is `query_ts` inside `[valid_from, valid_until)`?
     ///
@@ -514,6 +585,99 @@ impl KovaraIndex {
     pub fn get_correction_authority(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey::CorrectionAuthority)
     }
+
+
+    /// Nominate a new correction authority (CT-37).
+    ///
+    /// Both the **nomination** and the later **acceptance** require authentication:
+    /// the current authority must sign this call, and the nominee must sign
+    /// [`Self::accept_correction_authority`]. Until acceptance, the current
+    /// authority remains in force. A new nomination replaces any pending one
+    /// and restarts the delay.
+    ///
+    /// # Errors
+    /// * [`Error::CorrectionAuthorityNotConfigured`] — bootstrap with
+    ///   [`Self::set_correction_authority`] first.
+    /// * [`Error::Unauthorized`] — `authority` is not the current authority.
+    pub fn nominate_correction_authority(
+        env: Env,
+        authority: Address,
+        new_authority: Address,
+    ) -> Result<(), Error> {
+        let current: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::CorrectionAuthority)
+            .ok_or(Error::CorrectionAuthorityNotConfigured)?;
+        if authority != current {
+            return Err(Error::Unauthorized);
+        }
+        authority.require_auth();
+        let effective_at = env
+            .ledger()
+            .timestamp()
+            .saturating_add(CORRECTION_AUTHORITY_ROTATION_DELAY);
+        env.storage().instance().set(
+            &DataKey::PendingCorrectionAuthority,
+            &PendingCorrectionAuthority {
+                authority: new_authority.clone(),
+                effective_at,
+            },
+        );
+        env.events().publish(
+            (soroban_sdk::symbol_short!("ca_prop"),),
+            (current, new_authority, effective_at),
+        );
+        Ok(())
+    }
+
+    /// Nominee accepts a pending correction-authority transfer (CT-37).
+    ///
+    /// Requires the nominee's signature (`require_auth`). On success the
+    /// pending nomination is cleared and the nominee becomes the sole
+    /// correction authority.
+    ///
+    /// # Errors
+    /// * [`Error::NoPendingAuthorityRotation`] — nothing has been nominated.
+    /// * [`Error::Unauthorized`] — caller is not the nominee.
+    /// * [`Error::AuthorityRotationDelayNotElapsed`] — accepted too early.
+    pub fn accept_correction_authority(
+        env: Env,
+        new_authority: Address,
+    ) -> Result<(), Error> {
+        let pending: PendingCorrectionAuthority = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingCorrectionAuthority)
+            .ok_or(Error::NoPendingAuthorityRotation)?;
+        if pending.authority != new_authority {
+            return Err(Error::Unauthorized);
+        }
+        if env.ledger().timestamp() < pending.effective_at {
+            return Err(Error::AuthorityRotationDelayNotElapsed);
+        }
+        new_authority.require_auth();
+        let old: Option<Address> = env.storage().instance().get(&DataKey::CorrectionAuthority);
+        env.storage()
+            .instance()
+            .set(&DataKey::CorrectionAuthority, &new_authority);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingCorrectionAuthority);
+        env.events().publish(
+            (soroban_sdk::symbol_short!("ca_acc"),),
+            (old, new_authority),
+        );
+        Ok(())
+    }
+
+    /// Pending correction-authority nominee, if any (CT-37).
+    pub fn get_pending_correction_authority(env: Env) -> Option<PendingCorrectionAuthority> {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingCorrectionAuthority)
+    }
+
 
     /// Correct an already published daily value.
     ///

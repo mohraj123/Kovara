@@ -5,7 +5,7 @@
 //! pending nomination, accepted by exactly the nominee, at or after
 //! `effective_at = nominated_at + UPDATER_ROTATION_DELAY`.
 
-use kovara_index::{Error, KovaraIndex, KovaraIndexClient, PendingUpdater, UPDATER_ROTATION_DELAY};
+use kovara_index::{Error, KovaraIndex, KovaraIndexClient, PendingUpdater, UPDATER_ROTATION_DELAY, CORRECTION_AUTHORITY_ROTATION_DELAY, PendingCorrectionAuthority};
 use soroban_sdk::{
     testutils::{Address as _, Ledger},
     Address, Env, Symbol,
@@ -289,4 +289,74 @@ fn revisions_and_admin_correction() {
         (150, 100, s.admin.clone(), true)
     );
     assert_eq!(s.client.get_revision(&s.ng, &1, &2), None);
+}
+
+// ── CT-37: correction authority transfer (nominate + accept, both auth'd) ──
+
+#[test]
+fn correction_authority_transfer_requires_auth_on_nomination_and_acceptance() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|l| l.timestamp = T0);
+    let id = env.register(KovaraIndex, ());
+    let client = KovaraIndexClient::new(&env, &id);
+    let (auth1, auth2, stranger) = (
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    );
+
+    client.set_correction_authority(&auth1);
+    assert_eq!(client.get_correction_authority(), Some(auth1.clone()));
+
+    // Stranger cannot nominate.
+    assert_eq!(
+        client.try_nominate_correction_authority(&stranger, &auth2),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert!(client.get_pending_correction_authority().is_none());
+
+    // Current authority nominates (authenticated).
+    client.nominate_correction_authority(&auth1, &auth2);
+    let pending = client.get_pending_correction_authority().expect("pending");
+    assert_eq!(pending.authority, auth2);
+    assert_eq!(pending.effective_at, T0 + CORRECTION_AUTHORITY_ROTATION_DELAY);
+
+    // Too early: nominee cannot accept yet.
+    assert_eq!(
+        client.try_accept_correction_authority(&auth2),
+        Err(Ok(Error::AuthorityRotationDelayNotElapsed))
+    );
+    // Wrong nominee cannot accept.
+    assert_eq!(
+        client.try_accept_correction_authority(&stranger),
+        Err(Ok(Error::Unauthorized))
+    );
+    // Authority unchanged until acceptance.
+    assert_eq!(client.get_correction_authority(), Some(auth1.clone()));
+
+    // After delay, nominee accepts (authenticated).
+    set_time(&env, T0 + CORRECTION_AUTHORITY_ROTATION_DELAY);
+    client.accept_correction_authority(&auth2);
+    assert_eq!(client.get_correction_authority(), Some(auth2.clone()));
+    assert!(client.get_pending_correction_authority().is_none());
+}
+
+#[test]
+fn correction_authority_transfer_leaves_state_unchanged_on_denial() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|l| l.timestamp = T0);
+    let id = env.register(KovaraIndex, ());
+    let client = KovaraIndexClient::new(&env, &id);
+    let auth1 = Address::generate(&env);
+    let auth2 = Address::generate(&env);
+    client.set_correction_authority(&auth1);
+
+    // Accept with nothing pending → no state change.
+    assert_eq!(
+        client.try_accept_correction_authority(&auth2),
+        Err(Ok(Error::NoPendingAuthorityRotation))
+    );
+    assert_eq!(client.get_correction_authority(), Some(auth1));
 }
