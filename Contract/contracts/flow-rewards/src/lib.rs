@@ -33,6 +33,9 @@ const INSTANCE_TTL_EXTEND_TO: u32 = 500_000;
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Error {
+    /// Asset is not on the configured allowlist (CT-40).
+    AssetNotAllowed = 60,
+
     InvalidAmount = 1,
     UnsupportedRole = 2,
     DuplicateGrant = 3,
@@ -90,6 +93,8 @@ pub enum DataKey {
     LegacyTimestamp(u64),
     SchemaVersion,
     GrantExpiry(u64),
+    /// Ordered list of reward asset contract addresses (CT-40).
+    AssetAllowlist,
 }
 
 #[contracttype]
@@ -350,7 +355,56 @@ impl FlowRewards {
         Self::grants_paused(env)
     }
 
-    pub fn set_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+    
+    // ── Cross-contract asset allowlist (CT-40) ─────────────────────────────
+    //
+    // Configuration expectation: when non-empty, only listed SAC/token
+    // addresses may be used as reward assets. An empty allowlist means
+    // unrestricted (same semantics as country allowlists elsewhere).
+    // Rejection: unknown assets return `Error::AssetNotAllowed` before any
+    // balance mutation.
+
+    /// Replace the reward-asset allowlist. Admin-only.
+    pub fn set_asset_allowlist(env: Env, admin: Address, assets: Vec<Address>) -> Result<(), Error> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::AssetAllowlist, &assets);
+        env.events().publish((soroban_sdk::symbol_short!("asset_al"),), assets.len());
+        Ok(())
+    }
+
+    /// Current asset allowlist. Empty = unrestricted.
+    pub fn get_asset_allowlist(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::AssetAllowlist)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Whether `asset` is permitted. Empty allowlist allows all.
+    pub fn is_asset_allowed(env: Env, asset: Address) -> bool {
+        let list = Self::get_asset_allowlist(env.clone());
+        if list.is_empty() {
+            return true;
+        }
+        for i in 0..list.len() {
+            if list.get(i).unwrap() == asset {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Guard used by claim/grant paths: refuse assets not on the allowlist.
+    pub fn require_asset_allowed(env: &Env, asset: &Address) -> Result<(), Error> {
+        if Self::is_asset_allowed(env.clone(), asset.clone()) {
+            Ok(())
+        } else {
+            Err(Error::AssetNotAllowed)
+        }
+    }
+
+pub fn set_admin(env: Env, new_admin: Address) -> Result<(), Error> {
         let old: Option<Address> = env.storage().instance().get(&DataKey::Admin);
         if old.is_some() { return Err(Error::Unauthorized); }
         new_admin.require_auth();
