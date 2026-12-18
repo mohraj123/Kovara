@@ -219,6 +219,50 @@ export function createPostsRouter(db: Database): Router {
     }
   );
 
+  router.get(
+    "/:id/edits",
+    async (req: Request, res: Response<Record<string, unknown> | ApiErrorResponse>): Promise<void> => {
+      const parsedId = parseNumericId(req.params.id);
+      if (!parsedId.ok) {
+        sendValidationError(res, parsedId.issue);
+        return;
+      }
+      const parsed = validate<{ limit: number; offset: number }>(
+        {
+          limit: { parse: parseListLimit, required: false, default: DEFAULT_LIMIT },
+          offset: { parse: parseOffset, required: false, default: DEFAULT_OFFSET },
+        },
+        { limit: req.query.limit, offset: req.query.offset }
+      );
+      if (!parsed.ok) {
+        sendValidationError(res, parsed.issue);
+        return;
+      }
+
+      const post = await db.getPost(parsedId.value);
+      if (!post) {
+        res.status(404).json({ error: "Post not found", code: "NOT_FOUND" });
+        return;
+      }
+
+      const { limit, offset } = parsed.value;
+      const { edits, total } = await db.listPostEdits(parsedId.value, { limit, offset });
+      res.json({
+        post_id: parsedId.value.toString(),
+        edits: edits.map((edit) => ({
+          ledger: edit.ledger,
+          content: edit.content,
+          author: edit.author,
+          edited_at: edit.edited_at.toISOString(),
+        })),
+        total,
+        limit,
+        offset,
+        has_more: offset + edits.length < total,
+      });
+    }
+  );
+
   /**
    * DELETE /posts/:id
    * Soft-deletes a post (BE-03).

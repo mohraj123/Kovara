@@ -10,6 +10,15 @@ export interface PostDeletedEvent {
   post_id: bigint;
   author: string;
 }
+
+export interface PostEditedEvent {
+  post_id: bigint;
+  author: string;
+  content: string;
+  ledger?: number;
+}
+
+export interface PostUpdatedEvent extends PostEditedEvent {}
  // const applied = await getAppliedMigrations(pool);
 /**
  * Handle a Follow event.
@@ -75,6 +84,25 @@ export function validatePostCreatedEvent(event: unknown): asserts event is PostC
   }
   if (typeof e.author !== "string" || e.author.trim() === "") {
     throw new Error("PostCreated event missing or invalid field: author");
+  }
+}
+
+export function validatePostEditedEvent(event: unknown): asserts event is PostEditedEvent {
+  if (!event || typeof event !== "object") {
+    throw new Error("PostEdited event must be a non-null object");
+  }
+  const e = event as Record<string, unknown>;
+  if (typeof e.post_id !== "bigint" && typeof e.post_id !== "number" && typeof e.post_id !== "string") {
+    throw new Error("PostEdited event missing or invalid field: post_id");
+  }
+  if (typeof e.author !== "string" || e.author.trim() === "") {
+    throw new Error("PostEdited event missing or invalid field: author");
+  }
+  if (typeof e.content !== "string") {
+    throw new Error("PostEdited event missing or invalid field: content");
+  }
+  if (e.ledger !== undefined && (typeof e.ledger !== "number" || !Number.isInteger(e.ledger))) {
+    throw new Error("PostEdited event field 'ledger' must be an integer");
   }
 }
 
@@ -183,6 +211,65 @@ export async function handlePostDeleted(
   }
 }
 
+export async function handlePostEdited(
+  pool: Pool,
+  event: PostEditedEvent,
+  context: PostEventContext
+): Promise<void> {
+  const postId = validatePostId(event.post_id, "post_id");
+  const author = requireAuthor(event.author);
+  if (typeof event.content !== "string") {
+    throw new Error("Invalid post edit content: must be a string");
+  }
+  const content = event.content.trim();
+  if (content.length === 0) {
+    throw new Error("Invalid post edit content: must not be empty");
+  }
+  if (content.length > 280) {
+    throw new Error("Invalid post edit content: exceeds 280 characters");
+  }
+
+  const ledger =
+    event.ledger ??
+    (Number.isInteger(context.ledgerSeq) ? context.ledgerSeq : 0);
+  if (ledger < 0) {
+    throw new Error("Invalid post edit ledger: must be non-negative");
+  }
+
+  const editedAt =
+    context.timestamp instanceof Date && !isNaN(context.timestamp.getTime())
+      ? context.timestamp
+      : new Date();
+
+  try {
+    await pool.query(
+      `INSERT INTO post_edits (post_id, ledger, author, content, edited_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (post_id, ledger) DO NOTHING`,
+      [postId.toString(), ledger, author, content, editedAt]
+    );
+
+    const result = await pool.query(
+      `UPDATE posts
+       SET content = $1, edited_ledger = $2
+       WHERE id = $3 AND author = $4 AND deleted_at IS NULL
+         AND COALESCE(edited_ledger, 0) < $2`,
+      [content, ledger, postId.toString(), author]
+    );
+
+    if (result.rowCount === 0) {
+      logger.info(`Post ${postId} edit at ledger ${ledger} already applied or stale (idempotent skip)`);
+    } else {
+      logger.always(`Post ${postId} edited by ${author} at ledger ${ledger}`);
+    }
+  } catch (error) {
+    logger.error(`Error handling PostEditedEvent for post ${postId}:`, error);
+    throw error;
+  }
+}
+
+export const handlePostUpdated = handlePostEdited;
+
 export async function fetchPostContent(_contractId: string, _postId: bigint): Promise<string> {
   return "";
 }
@@ -211,6 +298,21 @@ export function createMockPostDeletedEvent(
     context: {
       txHash: "0xabcdef1234567890",
       ledgerSeq: 12346,
+      timestamp: new Date(),
+    },
+  };
+}
+
+export function createMockPostEditedEvent(
+  post_id: bigint = 1n,
+  author: string = "GXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+  content: string = "Edited post content"
+): { event: PostEditedEvent; context: PostEventContext } {
+  return {
+    event: { post_id, author, content, ledger: 12347 },
+    context: {
+      txHash: "0x1234567890abcdef",
+      ledgerSeq: 12347,
       timestamp: new Date(),
     },
   };
