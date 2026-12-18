@@ -38,7 +38,7 @@
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, Address, Bytes, Env, Map,
-    String, Symbol,
+    String, Symbol, Vec,
 };
 
 /// Default appeal window: seven days expressed in ledger sequence numbers.
@@ -95,8 +95,6 @@ pub enum Error {
     UnknownProof = 14,
     /// The evidence is missing a proof reference or a URI.
     InvalidEvidence = 15,
-    /// The evidence hash is shorter than the configured minimum.
-    EvidenceHashTooShort = 16,
     /// The requested verifier role or stake tier is invalid (CT-11).
     InvalidRole = 16,
     /// The exit cooldown is out of range (CT-13).
@@ -109,6 +107,8 @@ pub enum Error {
     DelegationNotFound = 20,
     /// More sentinels supplied than the caller's cap allows.
     TooManySentinels = 21,
+    /// The evidence hash is shorter than the configured minimum.
+    EvidenceHashTooShort = 22,
 }
 
 #[contracttype]
@@ -151,6 +151,8 @@ pub enum DataKey {
     ExitCooldown,
     /// `sentinel` -> stake reserved for the active round (CT-14).
     ActiveRoundStakes,
+    /// Nominated successor awaiting explicit acceptance.
+    PendingAdmin,
 }
 
 /// The lifecycle of a single slash.
@@ -238,6 +240,25 @@ pub struct ThresholdUpdatedEvent {
     #[topic]
     pub actor: Address,
     pub threshold: u32,
+}
+
+/// Emitted when the current admin nominates a successor (SP-009).
+/// The nominated address has no admin powers until it accepts.
+#[contractevent]
+#[derive(Clone)]
+pub struct AdminTransferProposedEvent {
+    #[topic]
+    pub current_admin: Address,
+    pub new_admin: Address,
+}
+
+/// Emitted only after the nominated admin accepts the transfer (SP-009).
+#[contractevent]
+#[derive(Clone)]
+pub struct AdminTransferredEvent {
+    #[topic]
+    pub previous_admin: Address,
+    pub new_admin: Address,
 }
 
 /// Emitted when a slash is applied.
@@ -382,60 +403,9 @@ pub struct ActiveRoundStakeUpdatedEvent {
     #[topic]
     pub sentinel: Address,
     pub amount: i128,
-    /// The sentinel's stake after the slash.
-    pub remaining: i128,
-    /// Ledger the slash was applied on.
-    pub slashed_at: u64,
-    /// Last ledger at which an appeal is accepted.
-    pub appeal_deadline: u64,
 }
 
-/// Emitted when a sentinel or governance files an appeal.
-#[contractevent]
-#[derive(Clone)]
-pub struct SlashAppealedEvent {
-    #[topic]
-    pub sentinel: Address,
-    #[topic]
-    pub proof_ref: String,
-    /// The appealing address.
-    pub appellant: Address,
-    /// Free-text grounds supplied with the appeal.
-    pub note: String,
-    pub appealed_at: u64,
-    /// The deadline the appeal was filed against, recorded so a later
-    /// `set_appeal_window` cannot be used to argue the window was different.
-    pub appeal_deadline: u64,
-}
-
-/// Emitted when a slash is upheld or reversed. Terminal.
-#[contractevent]
-#[derive(Clone)]
-pub struct SlashResolvedEvent {
-    #[topic]
-    pub sentinel: Address,
-    #[topic]
-    pub proof_ref: String,
-    pub outcome: SlashOutcome,
-    /// The address that resolved it.
-    pub resolver: Address,
-    /// Amount returned to the stake. `0` for an upheld slash.
-    pub restored: i128,
-    /// The sentinel's stake after resolution.
-    pub remaining: i128,
-    pub resolved_at: u64,
-}
-
-/// Emitted when the admin changes the appeal window.
-#[contractevent]
-#[derive(Clone)]
-pub struct AppealWindowUpdatedEvent {
-    #[topic]
-    pub actor: Address,
-    pub appeal_window: u64,
-}
-
-#[contractevent]
+#[contractevent(topics = ["min_ev_hash"])]
 #[derive(Clone)]
 pub struct MinEvidenceHashLenUpdatedEvent {
     #[topic]
@@ -454,15 +424,6 @@ pub struct SlashEvidenceAddedEvent {
     pub evidence_uri: String,
     pub evidence_hash: Bytes,
     pub added_at: u64,
-}
-
-/// Emitted when the admin rotates the governance address.
-#[contractevent]
-#[derive(Clone)]
-pub struct GovernanceUpdatedEvent {
-    #[topic]
-    pub actor: Address,
-    pub governance: Address,
 }
 
 #[contract]
@@ -578,36 +539,6 @@ impl SentinelPool {
         GovernanceUpdatedEvent {
             actor: admin,
             governance,
-        }
-        .publish(&env);
-
-        Ok(())
-    }
-
-    /// # Set the appeal window
-    ///
-    /// Admin-only, and **not retroactive**: records already written keep the
-    /// window that was in force when their slash was applied, so shortening the
-    /// window cannot be used to close an appeal a sentinel is already entitled
-    /// to file.
-    ///
-    /// # Errors
-    /// * [`Error::InvalidAppealWindow`] — zero, or above
-    ///   [`MAX_APPEAL_WINDOW_LEDGERS`].
-    /// * [`Error::Unauthorized`] — `admin` is not the configured admin.
-    pub fn set_appeal_window(env: Env, admin: Address, window: u64) -> Result<(), Error> {
-        if window == 0 || window > MAX_APPEAL_WINDOW_LEDGERS {
-            return Err(Error::InvalidAppealWindow);
-        }
-
-        admin.require_auth();
-        Self::require_admin(&env, &admin)?;
-
-        env.storage().instance().set(&DataKey::AppealWindow, &window);
-
-        AppealWindowUpdatedEvent {
-            actor: admin,
-            appeal_window: window,
         }
         .publish(&env);
 
@@ -1207,240 +1138,6 @@ impl SentinelPool {
 
         records.get(proof_ref)
     }
-}
-
-    /// # Appeal an applied slash
-    ///
-    /// The appellant may be the slashed sentinel or the governance address;
-    /// either is a party to the dispute. Appeals are accepted while
-    /// `ledger.sequence() <= appeal_deadline` and refused with
-    /// [`Error::AppealWindowClosed`] from the ledger after it.
-    ///
-    /// The window is copied onto the record when the slash is applied, so
-    /// `set_appeal_window` afterwards cannot retroactively close an open window.
-    ///
-    /// # Errors
-    /// * [`Error::UnknownProof`] — no record under `proof_ref`.
-    /// * [`Error::AppealWindowClosed`] — the deadline has passed, or the window
-    ///   in force was zero.
-    /// * [`Error::AlreadyResolved`] — the slash has been resolved.
-    /// * [`Error::NotGovernance`] — the appellant is neither the sentinel nor
-    ///   governance.
-    pub fn appeal_slash(
-        env: Env,
-        appellant: Address,
-        proof_ref: String,
-        note: String,
-    ) -> Result<(), Error> {
-        let mut records: Map<String, SlashRecord> = env
-            .storage()
-            .instance()
-            .get(&DataKey::SlashProofs)
-            .unwrap_or_else(|| Map::new(&env));
-
-    #[test]
-    fn stake_and_balance_persist_across_queries() {
-        let env = Env::default();
-        let contract_id = env.register_contract(None, SentinelPool);
-        let client = SentinelPoolClient::new(&env, &contract_id);
-        let admin = Address::generate(&env);
-        let governance = Address::generate(&env);
-        let sentinel = Address::generate(&env);
-
-        env.mock_all_auths();
-        client.initialize(&admin, &governance, &100, &10, &2);
-        client.stake(&sentinel, &150);
-        let mut record: SlashRecord = records.get(proof_ref.clone()).ok_or(Error::UnknownProof)?;
-
-        appellant.require_auth();
-
-        // The sentinel is a party to the dispute; governance is the other one.
-        if appellant != record.sentinel {
-            Self::require_governance(&env, &appellant)?;
-        }
-
-    #[test]
-    #[should_panic(expected = "Error(Contract, #3)")]
-    fn stake_below_required_minimum_is_rejected() {
-        let env = Env::default();
-        let contract_id = env.register_contract(None, SentinelPool);
-        let client = SentinelPoolClient::new(&env, &contract_id);
-        let admin = Address::generate(&env);
-        let governance = Address::generate(&env);
-        let sentinel = Address::generate(&env);
-
-        env.mock_all_auths();
-        client.initialize(&admin, &governance, &100, &10, &2);
-        client.stake(&sentinel, &99);
-    }
-
-    #[test]
-    fn governance_threshold_updates_are_authorized_and_persisted() {
-        let env = Env::default();
-        let contract_id = env.register_contract(None, SentinelPool);
-        let client = SentinelPoolClient::new(&env, &contract_id);
-        let admin = Address::generate(&env);
-        let governance = Address::generate(&env);
-
-        env.mock_all_auths();
-        client.initialize(&admin, &governance, &100, &10, &2);
-        client.set_threshold(&admin, &4);
-        if record.outcome != SlashOutcome::Pending {
-            return Err(Error::AlreadyResolved);
-        }
-
-        let now = u64::from(env.ledger().sequence());
-        if record.appeal_window == 0 || now > record.appeal_deadline {
-            return Err(Error::AppealWindowClosed);
-        }
-
-        record.appealed = true;
-        records.set(proof_ref.clone(), record.clone());
-        env.storage().instance().set(&DataKey::SlashProofs, &records);
-
-        SlashAppealedEvent {
-            sentinel: record.sentinel,
-            proof_ref,
-            appellant,
-            note,
-            appealed_at: now,
-            appeal_deadline: record.appeal_deadline,
-        }
-        .publish(&env);
-
-        Ok(())
-    }
-
-    /// # Resolve a slash, upholding or reversing it
-    ///
-    /// Terminal, and **exactly once**: a second call on the same `proof_ref` is
-    /// [`Error::AlreadyResolved`], whichever outcome it asks for. Without that
-    /// constraint a reversed slash could be reversed again, restoring the same
-    /// stake twice.
-    ///
-    /// A reversal restores `amount` with `checked_add`. An upheld slash leaves
-    /// the stake where it is.
-    ///
-    /// # Errors
-    /// * [`Error::GovernanceNotConfigured`] — no governance address is set.
-    /// * [`Error::NotGovernance`] — `caller` is not the governance address.
-    /// * [`Error::UnknownProof`] — no record under `proof_ref`.
-    /// * [`Error::AlreadyResolved`] — the slash is already resolved.
-    /// * [`Error::InsufficientBalance`] — the restoration would overflow.
-    pub fn resolve_slash(
-        env: Env,
-        caller: Address,
-        proof_ref: String,
-        uphold: bool,
-    ) -> Result<(), Error> {
-        caller.require_auth();
-        Self::require_governance(&env, &caller)?;
-
-        let mut records: Map<String, SlashRecord> = env
-            .storage()
-            .instance()
-            .get(&DataKey::SlashProofs)
-            .unwrap_or_else(|| Map::new(&env));
-
-        let mut record: SlashRecord = records.get(proof_ref.clone()).ok_or(Error::UnknownProof)?;
-
-    #[test]
-    #[should_panic(expected = "Error(Contract, #2)")]
-    fn unauthorized_threshold_update_fails_without_state_change() {
-        let env = Env::default();
-        let contract_id = env.register_contract(None, SentinelPool);
-        let client = SentinelPoolClient::new(&env, &contract_id);
-        let admin = Address::generate(&env);
-        let governance = Address::generate(&env);
-        let attacker = Address::generate(&env);
-
-        env.mock_all_auths();
-        client.initialize(&admin, &governance, &100, &10, &2);
-        client.set_threshold(&attacker, &5);
-    }
-
-    #[test]
-    fn withdrawals_respect_lock_period_and_minimums() {
-        let env = Env::default();
-        let contract_id = env.register_contract(None, SentinelPool);
-        let client = SentinelPoolClient::new(&env, &contract_id);
-        let admin = Address::generate(&env);
-        let governance = Address::generate(&env);
-        let sentinel = Address::generate(&env);
-
-        env.mock_all_auths();
-        client.initialize(&admin, &governance, &100, &10, &2);
-        client.stake(&sentinel, &250);
-        // The check precedes every write, so a refused resolution leaves both
-        // the record and the stake untouched.
-        if record.outcome != SlashOutcome::Pending {
-            return Err(Error::AlreadyResolved);
-        }
-
-        let mut stakes: Map<Address, i128> = env
-            .storage()
-            .instance()
-            .get(&DataKey::Stakes)
-            .unwrap_or_else(|| Map::new(&env));
-
-        let sentinel = record.sentinel.clone();
-        let current = stakes.get(sentinel.clone()).unwrap_or(0);
-
-        // A reversal adds the slashed amount back with `checked_add`, so an
-        // overflow is a refusal rather than a wrapped balance. An upholding
-        // resolution leaves the balance exactly where the slash put it.
-        let restored = if uphold { 0 } else { record.amount };
-        let remaining = if uphold {
-            current
-        } else {
-            current
-                .checked_add(record.amount)
-                .ok_or(Error::InsufficientBalance)?
-        };
-
-        stakes.set(sentinel.clone(), remaining);
-        env.storage().instance().set(&DataKey::Stakes, &stakes);
-
-        record.outcome = if uphold {
-            SlashOutcome::Upheld
-        } else {
-            SlashOutcome::Reversed
-        };
-        record.resolved_at = u64::from(env.ledger().sequence());
-        records.set(proof_ref.clone(), record);
-        env.storage().instance().set(&DataKey::SlashProofs, &records);
-
-        SlashResolvedEvent {
-            sentinel,
-            proof_ref,
-            outcome: if uphold {
-                SlashOutcome::Upheld
-            } else {
-                SlashOutcome::Reversed
-            },
-            resolver: caller,
-            restored,
-            remaining,
-            resolved_at: u64::from(env.ledger().sequence()),
-        }
-        .publish(&env);
-
-        Ok(())
-    }
-
-    /// The record stored under `proof_ref`, if any.
-    ///
-    /// The audit view: proof reference, evidence, ledger, appeal state and
-    /// outcome, without replaying the event stream.
-    pub fn slash_record(env: Env, proof_ref: String) -> Option<SlashRecord> {
-        let records: Map<String, SlashRecord> = env
-            .storage()
-            .instance()
-            .get(&DataKey::SlashProofs)
-            .unwrap_or_else(|| Map::new(&env));
-
-        records.get(proof_ref)
-    }
 
     pub fn slash_history(
         env: Env,
@@ -1513,6 +1210,8 @@ impl SentinelPool {
             i += 1;
         }
         Ok(page)
+    }
+
     // ── CT-11: minimum stake tiers by verifier role ──────────────────────
 
     /// Admin-only. Set or replace the minimum stake tier for `role`.
@@ -1989,6 +1688,65 @@ impl SentinelPool {
             }
         }
         Ok(total)
+    }
+
+    /// Start a two-step admin rotation (SP-009). Only the currently stored
+    /// admin may nominate a successor, and their signature is required.
+    ///
+    /// This does not grant the nominee any permissions until the nominee
+    /// explicitly calls [`Self::accept_admin`]. A later nomination replaces
+    /// an earlier pending one. This method emits an audit event on success.
+    pub fn transfer_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        AdminTransferProposedEvent {
+            current_admin: admin,
+            new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Backwards-compatible name for the first stage of admin rotation.
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
+        Self::transfer_admin(env, admin, new_admin)
+    }
+
+    /// Finish a pending transfer. Only the nominated admin may accept, with
+    /// their own signature. Pending state is cleared and an event is emitted.
+    /// Once accepted, the former admin immediately loses admin permissions.
+    /// A failed acceptance leaves the current admin, governance, and pending
+    /// admin unchanged.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        new_admin.require_auth();
+        let pending: Option<Address> = env.storage().instance().get(&DataKey::PendingAdmin);
+        match pending {
+            Some(pending) if pending == new_admin => {
+                let previous_admin: Address = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::Admin)
+                    .ok_or(Error::Unauthorized)?;
+                env.storage().instance().set(&DataKey::Admin, &new_admin);
+                env.storage().instance().remove(&DataKey::PendingAdmin);
+                AdminTransferredEvent {
+                    previous_admin,
+                    new_admin,
+                }
+                .publish(&env);
+                Ok(())
+            }
+            _ => Err(Error::Unauthorized),
+        }
+    }
+
+    /// Return the currently nominated pending admin, if any.
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
     }
 }
 

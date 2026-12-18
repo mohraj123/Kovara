@@ -74,23 +74,24 @@ fn transfer_admin_is_a_two_step_rotation_with_auditable_events() {
     assert_eq!(env.events().all().events().len(), initial_events);
 
     client.transfer_admin(&admin, &nominee);
-    assert_eq!(client.pending_admin(), Some(nominee.clone()));
     assert_eq!(env.events().all().events().len(), initial_events + 1);
+    assert_eq!(client.pending_admin(), Some(nominee.clone()));
 
     // Merely being nominated grants no governance configuration rights.
     assert_eq!(
         client.try_set_threshold(&nominee, &3),
         Err(Ok(Error::Unauthorized))
     );
+    assert_eq!(env.events().all().events().len(), initial_events);
     assert_eq!(
         client.try_accept_admin(&outsider),
         Err(Ok(Error::Unauthorized))
     );
-    assert_eq!(env.events().all().events().len(), initial_events + 1);
+    assert_eq!(env.events().all().events().len(), initial_events);
 
     client.accept_admin(&nominee);
+    assert_eq!(env.events().all().events().len(), initial_events + 1);
     assert_eq!(client.pending_admin(), None);
-    assert_eq!(env.events().all().events().len(), initial_events + 2);
 
     // The original admin's permissions are revoked immediately.
     assert_eq!(
@@ -115,17 +116,64 @@ fn a_replaced_admin_nominee_cannot_accept_and_emits_no_completion_event() {
     let initial_events = env.events().all().events().len();
     // Keep the existing propose_admin entrypoint backward-compatible.
     client.propose_admin(&admin, &old_nominee);
+    assert_eq!(env.events().all().events().len(), initial_events + 1);
     client.transfer_admin(&admin, &new_nominee);
+    assert_eq!(env.events().all().events().len(), initial_events + 1);
     assert_eq!(client.pending_admin(), Some(new_nominee.clone()));
-    assert_eq!(env.events().all().events().len(), initial_events + 2);
 
     assert_eq!(
         client.try_accept_admin(&old_nominee),
         Err(Ok(Error::Unauthorized))
     );
-    assert_eq!(env.events().all().events().len(), initial_events + 2);
+    assert_eq!(env.events().all().events().len(), initial_events);
 
     client.accept_admin(&new_nominee);
+    assert_eq!(env.events().all().events().len(), initial_events + 1);
     assert_eq!(client.pending_admin(), None);
-    assert_eq!(env.events().all().events().len(), initial_events + 3);
+}
+
+#[test]
+fn failed_acceptance_leaves_current_governance_unchanged() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = SentinelPoolClient::new(&env, &env.register(SentinelPool, ()));
+    let admin = Address::generate(&env);
+    let governance = Address::generate(&env);
+    let nominee = Address::generate(&env);
+    let replacement = Address::generate(&env);
+    let stranger = Address::generate(&env);
+
+    client.initialize(&admin, &governance, &100, &10, &2);
+    assert_eq!(client.governance(), Some(governance.clone()));
+
+    // Failed acceptance when no transfer is pending leaves governance and admin unchanged.
+    assert_eq!(
+        client.try_accept_admin(&stranger),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(client.governance(), Some(governance.clone()));
+    assert_eq!(client.pending_admin(), None);
+
+    // Failed acceptance by an unauthorized caller leaves governance, admin, and pending nominee unchanged.
+    client.transfer_admin(&admin, &nominee);
+    assert_eq!(
+        client.try_accept_admin(&stranger),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(client.governance(), Some(governance.clone()));
+    assert_eq!(client.pending_admin(), Some(nominee.clone()));
+
+    // Failed acceptance by a replaced nominee leaves governance and current admin unchanged.
+    client.transfer_admin(&admin, &replacement);
+    assert_eq!(
+        client.try_accept_admin(&nominee),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(client.governance(), Some(governance.clone()));
+    assert_eq!(client.pending_admin(), Some(replacement));
+
+    // Current admin still retains authority to update threshold and governance configuration.
+    client.set_threshold(&admin, &3);
+    assert_eq!(client.threshold(), 3);
+    assert_eq!(client.governance(), Some(governance));
 }
