@@ -62,6 +62,14 @@ pub const DEFAULT_EXIT_COOLDOWN_LEDGERS: u64 = 100;
 /// Upper bound on the exit-request cooldown (CT-13).
 pub const MAX_EXIT_COOLDOWN_LEDGERS: u64 = 6_000_000;
 
+/// Most stake lots tracked per sentinel (SP-002).
+///
+/// Lots whose lock has elapsed are pruned on every stake, so this only bounds
+/// deposits made within a single lock period. Past the cap, a new deposit is
+/// merged into the newest lot and that lot's lock restarts from the current
+/// ledger: the merge can only lengthen a lock, never shorten one.
+pub const MAX_STAKE_LOTS: u32 = 32;
+
 /// Default verifier role name (CT-11).
 pub const ROLE_VERIFIER: &str = "verifier";
 /// Senior verifier role name (CT-11).
@@ -153,6 +161,19 @@ pub enum DataKey {
     ActiveRoundStakes,
     /// Nominee for two-step admin transfer (CT-42).
     PendingAdmin,
+    /// `sentinel` -> deposits still inside their lock period (SP-002).
+    StakeLots(Address),
+}
+
+/// One stake deposit and the ledger it was made at (SP-002).
+///
+/// The lock period applies to each deposit on its own, so topping up a stake
+/// locks only the new funds and never extends the lock on the existing balance.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StakeLot {
+    pub amount: i128,
+    pub staked_at: u64,
 }
 
 /// The lifecycle of a single slash.
@@ -691,6 +712,10 @@ impl SentinelPool {
             return Err(Error::StakeBelowMinimum);
         }
 
+        // SP-002: record the deposit as its own lot before the balance
+        // changes, so a legacy balance is seeded from the old timestamp.
+        Self::record_stake_lot(&env, &sentinel, current, amount);
+
         stakes.set(sentinel.clone(), new_total);
         env.storage().instance().set(&DataKey::Stakes, &stakes);
 
@@ -896,15 +921,11 @@ impl SentinelPool {
             .get(&DataKey::LockPeriod)
             .unwrap_or(0);
 
+        // SP-002: only funds whose own deposit has passed the lock period can
+        // leave. A top-up locks the new funds, not the balance already held.
         if lock_period > 0 {
-            let staked_at: Map<Address, u64> = env
-                .storage()
-                .instance()
-                .get(&DataKey::StakedAt)
-                .unwrap_or_else(|| Map::new(&env));
-            let last_staked = staked_at.get(sentinel.clone()).unwrap_or(0);
-            let elapsed = u64::from(env.ledger().sequence()).saturating_sub(last_staked);
-            if elapsed < lock_period {
+            let locked = Self::locked_stake(env.clone(), sentinel.clone());
+            if amount > current.saturating_sub(locked) {
                 return Err(Error::LockPeriodActive);
             }
         }
@@ -1701,6 +1722,102 @@ impl SentinelPool {
             .get(&DataKey::ExitRequestedAt)
             .unwrap_or_else(|| Map::new(&env));
         requests.get(sentinel)
+    }
+
+    /// Part of `sentinel`'s balance still inside its lock period (SP-002).
+    ///
+    /// Each deposit is locked for `lock_period` ledgers from the ledger it was
+    /// made at. The result never exceeds the current balance, so a slash is
+    /// taken from unlocked funds first and the remaining locked funds stay
+    /// locked.
+    pub fn locked_stake(env: Env, sentinel: Address) -> i128 {
+        let lock_period: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::LockPeriod)
+            .unwrap_or(0);
+        if lock_period == 0 {
+            return 0;
+        }
+        let balance = Self::balance(env.clone(), sentinel.clone());
+        let now = u64::from(env.ledger().sequence());
+        let mut locked: i128 = 0;
+        for lot in Self::stake_lots(&env, &sentinel, balance).iter() {
+            if now.saturating_sub(lot.staked_at) < lock_period {
+                locked = locked.saturating_add(lot.amount);
+            }
+        }
+        if locked > balance {
+            balance
+        } else {
+            locked
+        }
+    }
+
+    /// Deposits recorded for `sentinel`. A sentinel that staked before lots
+    /// were tracked has no entry; its whole balance is treated as one lot
+    /// from its last recorded stake, which is the lock it had before.
+    fn stake_lots(env: &Env, sentinel: &Address, balance: i128) -> Vec<StakeLot> {
+        if let Some(lots) = env
+            .storage()
+            .instance()
+            .get::<_, Vec<StakeLot>>(&DataKey::StakeLots(sentinel.clone()))
+        {
+            return lots;
+        }
+        let mut lots = Vec::new(env);
+        if balance > 0 {
+            let staked_at: Map<Address, u64> = env
+                .storage()
+                .instance()
+                .get(&DataKey::StakedAt)
+                .unwrap_or_else(|| Map::new(env));
+            lots.push_back(StakeLot {
+                amount: balance,
+                staked_at: staked_at.get(sentinel.clone()).unwrap_or(0),
+            });
+        }
+        lots
+    }
+
+    /// Add a deposit of `amount` to `sentinel`'s lots, dropping lots whose
+    /// lock has elapsed. `balance` is the balance before the deposit.
+    fn record_stake_lot(env: &Env, sentinel: &Address, balance: i128, amount: i128) {
+        let lock_period: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::LockPeriod)
+            .unwrap_or(0);
+        let now = u64::from(env.ledger().sequence());
+
+        let mut lots = Vec::new(env);
+        for lot in Self::stake_lots(env, sentinel, balance).iter() {
+            if now.saturating_sub(lot.staked_at) < lock_period {
+                lots.push_back(lot);
+            }
+        }
+
+        if lock_period > 0 {
+            let len = lots.len();
+            let last = if len > 0 { lots.get(len - 1) } else { None };
+            match last {
+                // Same ledger, or the cap is reached: merge into the newest
+                // lot and restart its lock now, which never shortens a lock.
+                Some(mut lot) if lot.staked_at == now || len >= MAX_STAKE_LOTS => {
+                    lot.amount = lot.amount.saturating_add(amount);
+                    lot.staked_at = now;
+                    lots.set(len - 1, lot);
+                }
+                _ => lots.push_back(StakeLot {
+                    amount,
+                    staked_at: now,
+                }),
+            }
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::StakeLots(sentinel.clone()), &lots);
     }
 
     /// Earliest ledger at which `sentinel` can withdraw, combining the stake
@@ -3164,5 +3281,143 @@ mod tests {
                 .outcome,
             SlashOutcome::Upheld
         );
+    }
+
+    // ── SP-002: a top-up must not reset the lock on the existing balance ──
+
+    fn setup_pool(env: &Env, lock_period: u64) -> (SentinelPoolClient<'_>, Address) {
+        let contract_id = env.register_contract(None, SentinelPool);
+        let client = SentinelPoolClient::new(env, &contract_id);
+        let admin = Address::generate(env);
+        let governance = Address::generate(env);
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &100, &lock_period, &2);
+        (client, contract_id)
+    }
+
+    fn set_ledger(env: &Env, sequence: u32) {
+        env.ledger().with_mut(|l| l.sequence_number = sequence);
+    }
+
+    #[test]
+    fn repeated_top_ups_cannot_postpone_withdrawal_indefinitely() {
+        let env = Env::default();
+        let (client, _) = setup_pool(&env, 10);
+        let sentinel = Address::generate(&env);
+
+        client.stake(&sentinel, &250);
+        // Exploit: add a trivial amount just before each lock would elapse.
+        set_ledger(&env, 9);
+        client.stake(&sentinel, &1);
+        set_ledger(&env, 18);
+        client.stake(&sentinel, &1);
+
+        // The original 250 has been locked for 19 ledgers and must be free.
+        set_ledger(&env, 19);
+        assert_eq!(client.locked_stake(&sentinel), 1);
+        client.withdraw(&sentinel, &150);
+        assert_eq!(client.balance(&sentinel), 102);
+    }
+
+    #[test]
+    fn top_up_funds_are_locked_on_their_own() {
+        let env = Env::default();
+        let (client, _) = setup_pool(&env, 10);
+        let sentinel = Address::generate(&env);
+
+        client.stake(&sentinel, &100);
+        set_ledger(&env, 5);
+        client.stake(&sentinel, &200);
+        assert_eq!(client.locked_stake(&sentinel), 300);
+
+        // At ledger 10 only the first deposit has unlocked.
+        set_ledger(&env, 10);
+        assert_eq!(client.locked_stake(&sentinel), 200);
+        assert_eq!(
+            client.try_withdraw(&sentinel, &101),
+            Err(Ok(Error::LockPeriodActive))
+        );
+        client.withdraw(&sentinel, &100);
+        assert_eq!(client.balance(&sentinel), 200);
+
+        // At ledger 15 the top-up has unlocked too.
+        set_ledger(&env, 15);
+        assert_eq!(client.locked_stake(&sentinel), 0);
+        client.withdraw(&sentinel, &100);
+        assert_eq!(client.balance(&sentinel), 100);
+    }
+
+    #[test]
+    fn stake_lots_are_bounded_and_merges_never_shorten_a_lock() {
+        let env = Env::default();
+        let (client, contract_id) = setup_pool(&env, 1_000);
+        let sentinel = Address::generate(&env);
+
+        client.stake(&sentinel, &100);
+        for i in 1..=(MAX_STAKE_LOTS + 5) {
+            set_ledger(&env, i);
+            client.stake(&sentinel, &1);
+        }
+        // A second stake in the same ledger merges into the newest lot.
+        client.stake(&sentinel, &1);
+
+        let lots: Vec<StakeLot> = env.as_contract(&contract_id, || {
+            env.storage()
+                .instance()
+                .get(&DataKey::StakeLots(sentinel.clone()))
+                .unwrap()
+        });
+        assert_eq!(lots.len(), MAX_STAKE_LOTS);
+        let total: i128 = lots.iter().map(|l| l.amount).sum();
+        assert_eq!(total, client.balance(&sentinel));
+        assert_eq!(lots.get(lots.len() - 1).unwrap().staked_at, MAX_STAKE_LOTS as u64 + 5);
+        assert_eq!(client.locked_stake(&sentinel), client.balance(&sentinel));
+    }
+
+    #[test]
+    fn legacy_balance_without_lots_keeps_its_original_lock() {
+        let env = Env::default();
+        let (client, contract_id) = setup_pool(&env, 10);
+        let sentinel = Address::generate(&env);
+
+        set_ledger(&env, 3);
+        client.stake(&sentinel, &250);
+        // Simulate a sentinel that staked before lots were recorded.
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .instance()
+                .remove(&DataKey::StakeLots(sentinel.clone()));
+        });
+
+        set_ledger(&env, 12);
+        assert_eq!(client.locked_stake(&sentinel), 250);
+        assert_eq!(
+            client.try_withdraw(&sentinel, &50),
+            Err(Ok(Error::LockPeriodActive))
+        );
+
+        // A top-up seeds the legacy balance as its own lot and locks only
+        // the new funds.
+        client.stake(&sentinel, &50);
+        set_ledger(&env, 13);
+        assert_eq!(client.locked_stake(&sentinel), 50);
+        client.withdraw(&sentinel, &150);
+        assert_eq!(client.balance(&sentinel), 150);
+    }
+
+    #[test]
+    fn locked_stake_never_exceeds_balance_after_a_slash() {
+        let env = Env::default();
+        let (client, contract_id) = setup_pool(&env, 10);
+        let sentinel = Address::generate(&env);
+
+        client.stake(&sentinel, &300);
+        env.as_contract(&contract_id, || {
+            let mut stakes: Map<Address, i128> =
+                env.storage().instance().get(&DataKey::Stakes).unwrap();
+            stakes.set(sentinel.clone(), 120);
+            env.storage().instance().set(&DataKey::Stakes, &stakes);
+        });
+        assert_eq!(client.locked_stake(&sentinel), 120);
     }
 }
